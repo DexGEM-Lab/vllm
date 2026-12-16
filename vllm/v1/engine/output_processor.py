@@ -180,6 +180,7 @@ class StreamingUpdate:
     prompt_token_ids: list[int] | None
     arrival_time: float
     final: bool = False
+    strict_request: EngineCoreRequest | None = None
 
 
 class RequestState:
@@ -259,19 +260,39 @@ class RequestState:
             deque() if stream_input else None
         )
 
-    def apply_streaming_update(self, update: StreamingUpdate) -> None:
+    def apply_streaming_update(
+        self, update: StreamingUpdate, tokenizer: TokenizerLike | None = None
+    ) -> None:
         # Apply the update to the request state.
         self.streaming_input = not update.final
-        # TODO also include relevant output tokens in new prompt here
-        #     (match scheduler behavior).
-        if update.prompt:
-            self.prompt = (
-                (self.prompt + update.prompt) if self.prompt else update.prompt
-            )
-        if self.prompt_token_ids:
-            self.prompt_token_ids.extend(update.prompt_token_ids or ())
-        else:
+        if (request := update.strict_request) is not None:
+            # A strict append supplies the entire next prompt. In particular,
+            # no decoder or logprob history from an abandoned turn may survive.
+            self.prompt = update.prompt
             self.prompt_token_ids = gc_untrack(update.prompt_token_ids or [])
+            params = request.sampling_params
+            assert params is not None
+            if not params.detokenize:
+                tokenizer = None
+            self.detokenizer = IncrementalDetokenizer.from_new_request(
+                tokenizer, request
+            )
+            self.logprobs_processor = LogprobsProcessor.from_new_request(
+                tokenizer, request
+            )
+            self.sent_tokens_offset = 0
+            self.num_session_reused_tokens = None
+            self.spec_decode_metrics = None
+        else:
+            # Legacy streaming input is incremental.
+            if update.prompt:
+                self.prompt = (
+                    (self.prompt + update.prompt) if self.prompt else update.prompt
+                )
+            if self.prompt_token_ids:
+                self.prompt_token_ids.extend(update.prompt_token_ids or ())
+            else:
+                self.prompt_token_ids = gc_untrack(update.prompt_token_ids or [])
         assert self.prompt_token_ids is not None
         self.prompt_len = len(self.prompt_token_ids)
         if self.stats is not None:
@@ -755,11 +776,12 @@ class OutputProcessor:
             prompt=prompt,
             prompt_token_ids=request.prompt_token_ids,
             arrival_time=request.arrival_time,
+            strict_request=request if request.persistent_session else None,
         )
 
         # Apply request updates now if the last input already completed.
         if req_state.input_chunk_queue is None:
-            req_state.apply_streaming_update(update)
+            req_state.apply_streaming_update(update, self.tokenizer)
             req_state.input_chunk_queue = deque()
         else:
             # Queue the streaming update otherwise.
@@ -914,7 +936,7 @@ class OutputProcessor:
                 if streaming_chunk_boundary:
                     if req_state.input_chunk_queue:
                         update = req_state.input_chunk_queue.popleft()
-                        req_state.apply_streaming_update(update)
+                        req_state.apply_streaming_update(update, self.tokenizer)
                     else:
                         req_state.input_chunk_queue = None
                 else:

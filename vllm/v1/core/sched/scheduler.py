@@ -64,6 +64,11 @@ from vllm.v1.core.sched.request_queue import (
     SchedulingPolicy,
     create_request_queue,
 )
+from vllm.v1.core.sched.session_boundary import (
+    SESSION_MAX_PARKED,
+    SessionBoundary,
+    supports_session_rollback,
+)
 from vllm.v1.core.sched.strict_append import make_strict_append_update
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -292,8 +297,13 @@ class Scheduler(SchedulerInterface):
         self._session_parked_deadlines: dict[str, float] = {}
         self._session_parked_req_ids: set[str] = set()
         self._session_evicted: list[Request] = []
+        self._session_boundaries: dict[str, SessionBoundary] = {}
         self._session_idle_ttl = 300.0
-        self._session_max_parked = 16
+        self._session_max_parked = SESSION_MAX_PARKED
+        self._session_rollback_supported = supports_session_rollback(
+            vllm_config, kv_cache_config.kv_cache_groups
+        )
+        self._rollback_sessions: set[str] = set()
         # Sessions whose streaming update was dropped for exceeding max_model_len.
         self.dropped_streaming_updates: list[Request] = []
 
@@ -1987,6 +1997,11 @@ class Scheduler(SchedulerInterface):
             iteration_details=iteration_details,
             preempted_req_ids=self.reset_preempted_req_ids,
             parked_req_ids=self._session_parked_req_ids,
+            session_snapshot_req_ids=(
+                self._session_parked_req_ids & self._session_boundaries.keys()
+                if self._session_parked_req_ids
+                else None
+            ),
             # finished_req_ids is an existing state in the scheduler,
             # instead of being newly scheduled in this step.
             # It contains the request IDs that are finished in between
@@ -2777,7 +2792,9 @@ class Scheduler(SchedulerInterface):
                 continue
 
             # Drop-mode stale output (same-step resume) is discarded entirely.
-            if output_is_stale and request.drop_stale_output:
+            if request.session_rolling_back or (
+                output_is_stale and request.drop_stale_output
+            ):
                 continue
 
             req_index = req_indices[req_id]
@@ -3338,6 +3355,15 @@ class Scheduler(SchedulerInterface):
             if self._update_request_as_session(request, update):
                 return False
 
+        if request.session_rollback_enabled:
+            self._release_session_boundary(request.request_id)
+            self._session_boundaries[request.request_id] = SessionBoundary.capture(
+                request, self.kv_cache_manager
+            )
+        self._park_streaming_request(request)
+        return False
+
+    def _park_streaming_request(self, request: Request) -> None:
         request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
         self.num_waiting_for_streaming_input += 1
         if request.persistent_session:
@@ -3351,7 +3377,6 @@ class Scheduler(SchedulerInterface):
                 time.monotonic() + self._session_idle_ttl
             )
             self._session_parked_req_ids.add(request.request_id)
-        return False
 
     def _update_request_with_output(
         self, request: Request, new_token_ids: list[int], is_stale: bool = False
@@ -3556,6 +3581,11 @@ class Scheduler(SchedulerInterface):
             # A persistent session owns its blocks rather than adopting APC.
             # This also makes APC cached-token accounting unambiguous on replay.
             request.prefix_cache_hit_limit = 0
+            request.session_rollback_enabled = self._session_rollback_supported
+            if request.session_rollback_enabled and request.structured_output_request:
+                raise ValueError(
+                    "rollback-enabled sessions do not support structured output"
+                )
         self._idle_step = None
         existing = self.requests.get(request.request_id)
         if request.persistent_session and request.session_append and existing is None:
@@ -3590,6 +3620,13 @@ class Scheduler(SchedulerInterface):
                 # Streaming-input session finished.
                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
         else:
+            if request.session_rollback_enabled:
+                # Queued/preempted continuations can retain checkpoints too.
+                if len(self._rollback_sessions) >= (
+                    self.max_num_running_reqs + self._session_max_parked
+                ):
+                    raise ValueError("persistent session snapshot capacity reached")
+                self._rollback_sessions.add(request.request_id)
             if request.resumable:
                 request.streaming_queue = deque()
             if self.connector is not None:
@@ -3727,6 +3764,8 @@ class Scheduler(SchedulerInterface):
 
         self.encoder_cache_manager.free(request)
         self._session_parked_deadlines.pop(request.request_id, None)
+        self._release_session_boundary(request.request_id)
+        self._rollback_sessions.discard(request.request_id)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         request_id = request.request_id
         self.finished_req_ids.add(request_id)
@@ -3835,6 +3874,51 @@ class Scheduler(SchedulerInterface):
             num_waiting = len(self.kv_holding_waiting)
         num_waiting -= self.num_waiting_for_streaming_input
         return num_waiting + num_running
+
+    def _release_session_boundary(self, request_id: str) -> None:
+        if (boundary := self._session_boundaries.pop(request_id, None)) is not None:
+            boundary.release(self.kv_cache_manager)
+
+    def begin_session_rollback(self, request_id: str) -> str:
+        self.expire_parked_sessions()
+        request = self.requests.get(request_id)
+        if request is None or request.is_finished() or not request.persistent_session:
+            return "not_found"
+        if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
+            return "noop"
+        if not request.session_rollback_enabled:
+            return "unsupported"
+        if request_id not in self._session_boundaries:
+            return "no_boundary"
+        request.session_rolling_back = True
+        return "rollback"
+
+    def restore_session_boundary(self, request_id: str) -> tuple[int, bool]:
+        request = self.requests[request_id]
+        assert request.session_rolling_back and request.num_in_flight_tokens == 0
+        assert request.streaming_queue is not None and not request.streaming_queue
+        if request.status == RequestStatus.RUNNING:
+            self.running.remove(request)
+        else:
+            self.waiting.remove_requests({request})
+            self.kv_holding_waiting.remove_requests({request})
+            self.async_kv_waiting.remove_requests({request})
+            self.deferred_waiting.discard(request)
+        self._inflight_prefills.discard(request)
+        self._unreserve_parked(request)
+        # Release discarded MM inputs before truncating their indices.
+        self.encoder_cache_manager.free(request)
+        self._pending_encoder_input_ids.pop(request_id, None)
+        pending_snapshot = request_id in self._session_parked_req_ids
+        self._session_boundaries[request_id].restore(request, self.kv_cache_manager)
+        request.session_rolling_back = False
+        self._park_streaming_request(request)
+        if not pending_snapshot:
+            # The explicit worker restore below removes the active row and
+            # restores its selector, rather than capturing the interrupted row.
+            self._session_parked_req_ids.discard(request_id)
+        self._enqueue_waiting_request(request)
+        return request.client_index, not pending_snapshot
 
     def session_expiry_delay(self) -> float | None:
         if not self._session_parked_deadlines:

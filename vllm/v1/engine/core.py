@@ -77,6 +77,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.session_boundary import session_snapshot_reserve
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     get_kv_cache_kind,
@@ -345,6 +346,12 @@ class EngineCore:
             available_gpu_memory = [0] * len(layer_configs)
 
         assert len(layer_configs) == len(available_gpu_memory)
+        if not vllm_config.cache_config.enable_extensible_kv_cache:
+            reserve = session_snapshot_reserve(vllm_config, global_kv_cache_groups)
+            if reserve:
+                available_gpu_memory = [
+                    max(0, space - reserve) for space in available_gpu_memory
+                ]
 
         # Track max_model_len before KV cache config to detect auto-fit changes
         max_model_len_before = vllm_config.model_config.max_model_len
@@ -766,7 +773,7 @@ class EngineCore:
                 self.scheduler.update_draft_token_ids(draft_token_ids)
 
     def step_with_batch_queue(
-        self,
+        self, *, schedule_new: bool = True
     ) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
         """Schedule and execute batches with the batch queue.
         Note that if nothing to output in this step, None is returned.
@@ -791,7 +798,11 @@ class EngineCore:
 
         model_executed = False
         # Workers need a deferred step's sample_tokens() before the next step.
-        if self.deferred_step is None and self.scheduler.should_schedule():
+        if (
+            schedule_new
+            and self.deferred_step is None
+            and self.scheduler.should_schedule()
+        ):
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
@@ -842,7 +853,7 @@ class EngineCore:
             # is non-empty.
             return None, False
 
-        if self._wait_for_new_request(batch_queue):
+        if schedule_new and self._wait_for_new_request(batch_queue):
             # Schedule the newly arrived request into the free slot.
             return None, model_executed
 
@@ -1892,6 +1903,57 @@ class EngineCoreProc(EngineCore):
                 *counts, kv_cache_usage=self.scheduler.get_kv_cache_usage()
             )
             self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
+
+    def rollback_session(self, request_id: str) -> str:
+        if not self.vllm_config.scheduler_config.enable_session_state_reuse:
+            return "not_found"
+        status = self.scheduler.begin_session_rollback(request_id)
+        if status != "rollback":
+            return status
+
+        # Bound the drain to work already submitted. Discard this request's
+        # results before they can commit a turn; deliver unrelated results as
+        # usual. The utility runs between steps, so sync mode has no batch left.
+        while self.batch_queue:
+            outputs, _ = self.step_with_batch_queue(schedule_new=False)
+            for output in outputs.items() if outputs else ():
+                self.output_queue.put_nowait(output)
+        if not self.scheduler.has_request(request_id):
+            return "not_found"  # A hard abort raced the drain.
+        client_index, restore_worker = self.scheduler.restore_session_boundary(
+            request_id
+        )
+        if restore_worker:
+            try:
+                self.model_executor.collective_rpc(
+                    "restore_session_boundary", args=(request_id,)
+                )
+            except Exception:
+                # Never resume from scheduler metadata whose worker bytes
+                # could not be restored.
+                self.scheduler.finish_requests(request_id, RequestStatus.FINISHED_ERROR)
+                self._send_finish_outputs_to_client(
+                    [request_id],
+                    client_index,
+                    FinishReason.ERROR,
+                    RequestError(
+                        code="session_rollback_failed", message="Worker restore failed"
+                    ),
+                )
+                raise
+        self.output_queue.put_nowait(
+            (
+                client_index,
+                EngineCoreOutputs(
+                    outputs=[
+                        EngineCoreOutput(
+                            request_id, [], finish_reason=FinishReason.ROLLBACK
+                        )
+                    ]
+                ),
+            )
+        )
+        return "rolled_back"
 
     def _process_input_queue(self):
         """Exits when an engine step needs to be performed."""

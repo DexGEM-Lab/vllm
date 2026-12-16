@@ -122,6 +122,7 @@ from vllm.utils.torch_utils import (
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+from vllm.v1.core.sched.session_boundary import session_snapshot_reserve
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
@@ -1348,6 +1349,10 @@ class Worker(WorkerBase):
                     self.device,
                     init_free_memory=self.init_free_memory,
                     requested_memory=int(self.requested_memory),
+                    torch_runtime_reserve_bytes=session_snapshot_reserve(
+                        self.vllm_config,
+                        self.model_runner.kv_cache_config.kv_cache_groups,
+                    ),
                 )
             )
 
@@ -1560,6 +1565,10 @@ class Worker(WorkerBase):
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         return self.model_runner.sample_tokens(grammar_output)
+
+    @torch.inference_mode()
+    def restore_session_boundary(self, req_id: str) -> None:
+        self.model_runner.restore_session_boundary(req_id)
 
     @torch.inference_mode()
     @with_gpu_sync_check

@@ -22,6 +22,16 @@ from vllm.sampling_params import SamplingParams
 router = APIRouter()
 
 
+class _Turn:
+    def __init__(self, item: StreamingInput, prompt_len: int):
+        self.item = item
+        self.prompt_len = prompt_len
+        self.output_tokens = 0
+        self.outputs: asyncio.Queue[RequestOutput | Exception | None] = asyncio.Queue()
+        self.submitted = asyncio.Event()
+        self.done = asyncio.Event()
+
+
 class _Session:
     def __init__(
         self,
@@ -36,15 +46,18 @@ class _Session:
         self.request_id = f"skydive-session-{uuid.uuid4().hex}"
         self.lora_request = lora_request
         self.registry = registry
-        self.inputs: asyncio.Queue[StreamingInput | None] = asyncio.Queue()
-        self.outputs: asyncio.Queue[RequestOutput | Exception | None] = asyncio.Queue()
-        self.lock = asyncio.Lock()
+        self.inputs: asyncio.Queue[_Turn] = asyncio.Queue()
+        self.turn: _Turn | None = None
+        self.rollback_lock = asyncio.Lock()
         self.accepted_tokens = 0
         self.task = asyncio.create_task(self._run(sampling_params))
 
     async def _input_stream(self) -> AsyncGenerator[StreamingInput, None]:
-        while (item := await self.inputs.get()) is not None:
-            yield item
+        while True:
+            turn = await self.inputs.get()
+            yield turn.item
+            # AsyncLLM has sent ADD before requesting the next input chunk.
+            turn.submitted.set()
 
     async def _run(self, sampling_params: SamplingParams) -> None:
         try:
@@ -56,15 +69,30 @@ class _Session:
                 session_id=self.session_id,
                 persistent_session=True,
             ):
-                await self.outputs.put(output)
+                turn = self.turn
+                if turn is None:
+                    continue
+                for choice in output.outputs:
+                    turn.output_tokens += len(choice.token_ids)
+                    if choice.finish_reason is not None:
+                        if choice.finish_reason != "rollback":
+                            self.accepted_tokens = turn.prompt_len + turn.output_tokens
+                        self.turn = None
+                        turn.done.set()
+                turn.outputs.put_nowait(output)
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            await self.outputs.put(error)
+            if self.turn is not None:
+                self.turn.outputs.put_nowait(error)
         finally:
             if self.registry.get(self.session_id) is self:
                 self.registry.pop(self.session_id)
-            await self.outputs.put(None)
+            if self.turn is not None:
+                self.turn.outputs.put_nowait(None)
+                self.turn.submitted.set()
+                self.turn.done.set()
+                self.turn = None
 
     async def close(self) -> None:
         self.task.cancel()
@@ -142,24 +170,24 @@ async def append(raw_request: Request) -> StreamingResponse:
             raise HTTPException(409, "session already exists")
         session = _Session(engine, session_id, sampling_params, lora_request, registry)
         registry[session_id] = session
-    if session.lock.locked():
+    if session.rollback_lock.locked() or session.turn is not None:
         raise HTTPException(409, "session has a request in progress")
-    await session.lock.acquire()
     previous_tokens = session.accepted_tokens
     if append_requested and prompt_len <= previous_tokens:
-        session.lock.release()
         raise HTTPException(400, "prompt is not a strict extension")
+    turn = _Turn(
+        StreamingInput(prompt=engine_input, sampling_params=sampling_params),
+        prompt_len,
+    )
+    session.turn = turn
+    session.inputs.put_nowait(turn)
 
     async def generate() -> AsyncGenerator[str, None]:
-        completed = False
         output_tokens = 0
         reused_tokens: int | None = None
         try:
-            await session.inputs.put(
-                StreamingInput(prompt=engine_input, sampling_params=sampling_params)
-            )
             while True:
-                result = await session.outputs.get()
+                result = await turn.outputs.get()
                 if result is None:
                     raise RuntimeError("persistent session closed")
                 if isinstance(result, Exception):
@@ -167,6 +195,7 @@ async def append(raw_request: Request) -> StreamingResponse:
                 if result.num_session_reused_tokens is not None:
                     reused_tokens = result.num_session_reused_tokens
                 for choice in result.outputs:
+                    interrupted = choice.finish_reason == "rollback"
                     output_tokens += len(choice.token_ids)
                     chunk = {
                         "id": session.request_id,
@@ -175,18 +204,22 @@ async def append(raw_request: Request) -> StreamingResponse:
                         "choices": [
                             {
                                 "index": choice.index,
-                                "delta": {"content": choice.text},
+                                "delta": {}
+                                if interrupted
+                                else {"content": choice.text},
                                 "finish_reason": choice.finish_reason,
                             }
                         ],
                     }
                     yield _event(chunk)
+                    if interrupted:
+                        yield "data: [DONE]\n\n"
+                        return
                     if choice.finish_reason is not None:
                         if reused_tokens is None:
                             raise RuntimeError(
                                 "engine omitted session reuse accounting"
                             )
-                        session.accepted_tokens = prompt_len + output_tokens
                         new_prompt_tokens = prompt_len - previous_tokens
                         yield _event(
                             {
@@ -200,7 +233,6 @@ async def append(raw_request: Request) -> StreamingResponse:
                                 },
                             }
                         )
-                        completed = True
                         yield "data: [DONE]\n\n"
                         return
         except asyncio.CancelledError:
@@ -209,9 +241,11 @@ async def append(raw_request: Request) -> StreamingResponse:
             yield _event({"error": {"message": str(error), "type": "session_error"}})
             yield "data: [DONE]\n\n"
         finally:
-            if not completed:
-                await session.close()
-            session.lock.release()
+            # A disconnected active append hard-closes unless a rollback
+            # already ended its turn. A retired SSE cannot close a later turn.
+            async with session.rollback_lock:
+                if session.turn is turn:
+                    await session.close()
 
     return StreamingResponse(generate(), media_type="text/event-stream")
 
@@ -222,7 +256,32 @@ async def close_session(session_id: str, request: Request) -> dict[str, str]:
     session = registry.get(session_id)
     if session is None:
         raise HTTPException(404, "session expired or not found")
-    if session.lock.locked():
+    if session.rollback_lock.locked() or session.turn is not None:
         raise HTTPException(409, "session has a request in progress")
-    await session.close()
+    async with session.rollback_lock:
+        await session.close()
     return {"status": "closed"}
+
+
+@router.post("/v1/skydive/session/{session_id}/rollback")
+async def rollback_session(session_id: str, request: Request) -> dict[str, str]:
+    registry = getattr(request.app.state, "skydive_sessions", {})
+    session = registry.get(session_id)
+    if session is None:
+        raise HTTPException(404, "session expired or not found")
+    async with session.rollback_lock:
+        turn = session.turn
+        if turn is not None:
+            await turn.submitted.wait()
+        status = await session.engine.rollback_session(session.request_id)
+        if status == "not_found":
+            raise HTTPException(404, "session expired or not found")
+        if status == "no_boundary":
+            raise HTTPException(409, "session has no completed turn to restore")
+        if status == "unsupported":
+            raise HTTPException(409, "rollback is unavailable for this model/cache")
+        if turn is not None and status == "rolled_back":
+            # Wait for AsyncLLM to retire the old output turn, not for the SSE
+            # client to read it. The next append may start as soon as we ACK.
+            await turn.done.wait()
+        return {"status": status}

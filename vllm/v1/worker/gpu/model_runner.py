@@ -1383,14 +1383,34 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # from the slot index.
         for req_id in sorted(finished_req_ids):
             self._remove_request(req_id)
+            if (
+                req_id in scheduler_output.finished_req_ids
+                and self.session_state is not None
+            ):
+                self.model_state.forget_session_boundary(req_id)
 
         # Unlike finished requests, these still own their scheduler block
         # tables. Only release the worker's bounded request row here.
         parked_req_ids = (scheduler_output.parked_req_ids or set()) - finished_req_ids
         if self.speculator is not None and parked_req_ids:
             self.speculator.on_requests_finished(parked_req_ids)
+        snapshot_ids = scheduler_output.session_snapshot_req_ids or ()
         for req_id in sorted(parked_req_ids):
+            if req_id in snapshot_ids:
+                req_idx = self.req_states.req_id_to_index[req_id]
+                self.model_state.capture_session_boundary(req_id, req_idx)
             self._remove_request(req_id, park=True)
+
+    def restore_session_boundary(self, req_id: str) -> None:
+        if self.speculator is not None:
+            self.speculator.on_requests_finished({req_id})
+        self._remove_request(req_id)
+        self.model_state.restore_session_boundary(req_id)
+        # A rollback ACK promises restored bytes. Wait for the worker's
+        # stream event, not an engine-wide/device-wide synchronization.
+        event = torch.cuda.Event()
+        event.record(self.main_stream)
+        event.synchronize()
 
     def free_states(self, scheduler_output: SchedulerOutput) -> None:
         if self.encoder_cache is not None:

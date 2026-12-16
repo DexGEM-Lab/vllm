@@ -40,6 +40,41 @@ Preemption can require recomputation and resets the actual reuse counter to zero
   does not force synchronous scheduling for other requests, or serialize every
   session decode step. Legacy streaming updates retain their old lifecycle.
 
+## Interrupt an append and roll back
+
+On the CUDA Qwen4 hybrid configuration (prefix caching enabled, with or without
+MTP), `POST /v1/skydive/session/{session_id}/rollback` discards the current
+append and restores the latest completed turn. Send it on a separate HTTP
+request while the append SSE stream is still open. A successful rollback returns
+`{"status":"rolled_back"}` and ends the interrupted SSE with
+`finish_reason: "rollback"` and `[DONE]`, without committed usage. Discard all
+text from that SSE, including text received before the interrupt. Then append
+against the complete history through the last completed turn, **without** the
+interrupted user input or assistant output. No `<|im_end|>` is synthesized.
+
+The scheduler serializes normal completion and rollback: if the append has
+already completed, it is the new committed boundary and rollback returns
+`{"status":"noop"}`. Repeating a rollback while parked is also a no-op and does
+not refresh the idle lease. Unknown/expired sessions return `404`; interrupting
+an initial turn with no completed boundary or an unsupported layout returns
+`409`. A bare SSE disconnect still closes an active session; use the rollback
+endpoint before disconnecting if the session must survive.
+
+At worker-row retirement the checkpoint copies the acceptance-selected GDN
+recurrent state and convolution window, PLE convolution and target/draft QSA
+raw-key rings. The scheduler pins the per-group tables and records the token,
+multimodal and computed frontiers. Target/draft attention and completed QSA
+compressed keys before the frontier are not duplicated: append does not write
+those rows. Private session pages are not published to APC. The last sampled
+but unmaterialized token stays in the accepted history and is fed first on the
+next append, as for a normal parked session.
+
+Rollback stops scheduling new work, drains and ignores already submitted output
+for that turn, restores the copied state and block tables, and frees discarded
+suffix pages before admitting another append. It does not re-prefill old input.
+The snapshot consumes about 63 MiB per Qwen4-35B session; the KV memory planner
+reserves the bounded snapshot budget separately from the pinned cache pages.
+
 ## Supported configuration and limits
 
 TP=PP=DP=1; no KV/encoder connectors, ReplaySSM, offload or repetition detection.
@@ -51,9 +86,10 @@ state path that does not borrow that context.
 
 The HTTP adapter is SSE-only, single API-server process / engine lifetime, without
 stop strings, beam search, tools, logprobs or echo. Disconnect and close abort the
-session. Rollback/barge-in snapshots, automatic compaction, reconnect across
-restart, distributed registries and concurrency-under-load qualification remain
-follow-ups.
+session. Rollback-enabled sessions also reject structured output and require the
+Qwen4 CUDA cache layouts with automatic KV sizing (no fixed block-count override).
+Arbitrary rewind, automatic compaction, reconnect across restart, distributed
+registries and concurrency-under-load qualification remain follow-ups.
 
 GPU qualification uses Qwen4-35B-A3B FP8 with nvfp4 KV and MTP-3 on one RTX PRO
 5000. An uncached prefill forced to the same 128+13 execution split is the

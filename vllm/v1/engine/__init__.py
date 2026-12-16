@@ -34,7 +34,7 @@ PauseMode = Literal["abort", "wait", "keep"]
 
 # These are possible values of RequestOutput.finish_reason,
 # so form part of the external API.
-FINISH_REASON_STRINGS = ("stop", "length", "abort", "error", "repetition")
+FINISH_REASON_STRINGS = ("stop", "length", "abort", "error", "repetition", "rollback")
 
 EEP_NOTIFICATION_CALL_ID = -1
 
@@ -93,6 +93,7 @@ class FinishReason(enum.IntEnum):
     ABORT = 2
     ERROR = 3
     REPETITION = 4
+    ROLLBACK = 5  # End a session turn, not the streaming-input session.
 
     def __str__(self):
         return FINISH_REASON_STRINGS[self.value]

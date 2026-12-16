@@ -138,6 +138,15 @@ class ModelState(ABC):
         """Release row-local state while retaining accepted sequence metadata."""
         self.remove_request(req_id)
 
+    def capture_session_boundary(self, req_id: str, req_index: int) -> None:
+        raise NotImplementedError
+
+    def restore_session_boundary(self, req_id: str) -> None:
+        raise NotImplementedError
+
+    def forget_session_boundary(self, req_id: str) -> None:
+        return None
+
     def apply_staged_writes(self) -> None:
         return None
 

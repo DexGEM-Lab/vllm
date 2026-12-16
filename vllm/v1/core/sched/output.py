@@ -306,6 +306,7 @@ class SchedulerOutput:
 
     # Parked persistent sessions release worker rows but retain KV blocks.
     parked_req_ids: set[str] | None = None
+    session_snapshot_req_ids: set[str] | None = None
 
     # Request IDs that are preempted in this step.
     # Only used for v2 model runner.

@@ -768,7 +768,7 @@ class KVCacheManager:
             return self.create_kv_cache_blocks(new_blocks)
 
         for mgr in self.coordinator.single_type_managers:
-            if isinstance(mgr, MambaManager):
+            if isinstance(mgr, MambaManager) and not request.session_rollback_enabled:
                 mgr.prepare_prefill_checkpoint(
                     request=request,
                     total_computed_tokens=num_local_computed_tokens

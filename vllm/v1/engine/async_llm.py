@@ -615,6 +615,15 @@ class AsyncLLM(EngineClient):
             raise
         return queue
 
+    async def rollback_session(self, request_id: str) -> str:
+        """Soft-interrupt a persistent input stream by its external request ID."""
+        internal_ids = self.output_processor.external_req_ids.get(request_id)
+        if not internal_ids or len(internal_ids) != 1:
+            return "not_found"
+        return await self.engine_core.call_utility_async(
+            "rollback_session", internal_ids[0]
+        )
+
     async def _add_request(
         self,
         request: EngineCoreRequest,

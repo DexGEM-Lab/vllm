@@ -353,6 +353,9 @@ class KVCacheCoordinator(ABC):
                 (including tokens that are already cached).
 
         """
+        # Rollback owns private pages; abandoned suffixes must never enter APC.
+        if request.session_rollback_enabled:
+            return
         boundaries = replay_boundaries(
             request.num_prompt_tokens,
             num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,

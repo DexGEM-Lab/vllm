@@ -266,6 +266,8 @@ class Request:
         # Count held session tokens at the start of the current turn; cleared
         # if the scheduler preempts and recomputes the request.
         self.session_reused_tokens = 0
+        self.session_rollback_enabled = False
+        self.session_rolling_back = False
         # None entry in the queue means finished.
         self.streaming_queue: deque[StreamingUpdate | None] | None = None
 

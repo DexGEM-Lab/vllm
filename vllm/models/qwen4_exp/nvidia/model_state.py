@@ -8,6 +8,9 @@ import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
@@ -31,6 +34,16 @@ class Qwen4ExpModelState(MambaHybridModelState):
         device: torch.device,
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
+        self._session_snapshots: dict[
+            str,
+            tuple[
+                tuple[torch.Tensor, torch.Tensor | None],
+                list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+            ],
+        ] = {}
+        self._session_cache_groups: list[
+            tuple[int, bool, tuple[tuple[torch.Tensor, ...], ...]]
+        ] = []
         config = self.model_config.hf_text_config
         self.uses_ngram_embedding = bool(config.ple_layer_ids)
         if not self.uses_ngram_embedding:
@@ -67,6 +80,71 @@ class Qwen4ExpModelState(MambaHybridModelState):
             if isinstance(module, Qwen4ExpNGramEmbedding)
             and isinstance(module.ngram_embedding, Qwen4ExpPLEHostStagedEmbedding)
         ]
+
+    def initialize_kv_cache(
+        self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
+    ) -> None:
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        if not self.scheduler_config.enable_session_state_reuse:
+            return
+        self._session_block_tables = block_tables
+        context = self.vllm_config.compilation_config.static_forward_context
+        groups = []
+        for gid, group in enumerate(kv_cache_config.kv_cache_groups):
+            recurrent = all(
+                isinstance(s, MambaSpec) for s in group.kv_cache_specs.values()
+            )
+            ring = group.manager_config.manager_cls is CircularBufferManager
+            if recurrent or ring:
+                layers = tuple(
+                    tuple(context[name].kv_cache)
+                    if recurrent
+                    else (context[name].kv_cache,)
+                    for name in group.layer_names
+                )
+                groups.append((gid, recurrent, layers))
+        self._session_cache_groups = groups
+
+    def capture_session_boundary(self, req_id: str, req_index: int) -> None:
+        accepted = self.num_accepted_tokens_gpu[req_index].clone()
+        col = (
+            self._mamba_state_idx_gpu[req_index].clone()
+            if self.prefix_caching
+            else None
+        )
+        captures = []
+        for gid, recurrent, layers in self._session_cache_groups:
+            table = self._session_block_tables.block_tables[gid].gpu[req_index]
+            if not recurrent:
+                conv_slot = table[:1].long()
+                temporal_slot = None
+            else:
+                # The convolutions hold the whole overlapping window in the
+                # live slot. GDN stores the selected temporal state in the
+                # accepted-offset slot. Retain the original selector/layout.
+                live = col if col is not None else accepted.new_zeros(())
+                conv_slot = table.index_select(0, live.reshape(1)).long()
+                temporal_slot = table.index_select(
+                    0, (live + accepted - 1).reshape(1)
+                ).long()
+            for states in layers:
+                for i, state in enumerate(states):
+                    slot = conv_slot if i == 0 else temporal_slot
+                    assert slot is not None
+                    # Ring slot must be copied: its table row is about to be reused.
+                    if not recurrent:
+                        slot = slot.clone()
+                    captures.append((state, slot, state.index_select(0, slot)))
+        self._session_snapshots[req_id] = ((accepted, col), captures)
+
+    def restore_session_boundary(self, req_id: str) -> None:
+        selectors, captures = self._session_snapshots[req_id]
+        for state, slot, data in captures:
+            state.index_copy_(0, slot, data)
+        self._parked_states[req_id] = selectors
+
+    def forget_session_boundary(self, req_id: str) -> None:
+        self._session_snapshots.pop(req_id, None)
 
     def _prepare_ngram_context(
         self,

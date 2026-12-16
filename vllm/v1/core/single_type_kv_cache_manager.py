@@ -2878,6 +2878,8 @@ class MambaManager(SingleTypeKVCacheManager):
     def cache_blocks_on_free(self, request: Request) -> None:
         """Cache the held latest decode-crossed boundary state and deprioritize
         superseded states."""
+        if request.session_rollback_enabled:
+            return
         if self.keep_decode_resume_state:
             blocks = self.req_to_blocks.get(request.request_id, [])
             idx = self._decode_resume_block_idx(

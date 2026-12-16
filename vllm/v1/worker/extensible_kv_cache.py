@@ -674,6 +674,7 @@ def measure_kv_cache_blocks(
     *,
     init_free_memory: int,
     requested_memory: int,
+    torch_runtime_reserve_bytes: int = 0,
 ) -> int:
     """Size an extensible KV cache from the memory free after warmup.
 
@@ -728,7 +729,9 @@ def measure_kv_cache_blocks(
         vllm_config.model_config.multimodal_config,
         getattr(vllm_config.parallel_config, "_api_process_count", 1),
     )
-    num_blocks = kv_cache.blocks_within(kv_cache_bytes)
+    num_blocks = kv_cache.blocks_within(
+        max(0, kv_cache_bytes - torch_runtime_reserve_bytes)
+    )
     # Torch may grow into what stays free once the cache is extended, less the
     # memory kept for multimodal IPC and for allocations outside torch.
     left_free = (
