@@ -9,13 +9,21 @@ from unittest.mock import MagicMock, patch
 from tests.v1.streaming_input.test_scheduler_streaming import (
     STOP_TOKEN,
     DummyRequest,
-    create_scheduler,
+)
+from tests.v1.streaming_input.test_scheduler_streaming import (
+    create_scheduler as create_mock_scheduler,
 )
 from vllm.v1.core.sched.strict_append import make_strict_append_update
 from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+
+def create_scheduler():
+    scheduler = create_mock_scheduler()
+    scheduler.scheduler_config.async_scheduling = False
+    return scheduler
 
 
 def _park(scheduler, request):

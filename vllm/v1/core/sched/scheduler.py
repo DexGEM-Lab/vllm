@@ -590,6 +590,11 @@ class Scheduler(SchedulerInterface):
             num_new_tokens: Tokens scheduled for this step.
 
         """
+        # Persistent sessions conservatively never verify draft tokens. Their
+        # target/GDN state is therefore parked at a non-speculative frontier.
+        if request.persistent_session:
+            return True
+
         # Case 1: a non-final prefill chunk stops before the request's last
         # known token, so this step samples nothing.
         if num_computed_tokens + num_new_tokens < request.num_tokens:
@@ -1522,6 +1527,7 @@ class Scheduler(SchedulerInterface):
                     # Not for diffusion where draft tokens can't be padded.
                     if (
                         (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
+                        and not request.persistent_session
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
                         and not prefill_scheduled
@@ -3458,6 +3464,12 @@ class Scheduler(SchedulerInterface):
                 # The request may have been finished. Skip.
                 continue
 
+            if request.persistent_session:
+                # Keep acceptance at one: a model-runner row can then be
+                # removed and re-created without losing speculative state bias.
+                request.spec_token_ids = []
+                continue
+
             if request.is_prefill_chunk:
                 # Ignore draft tokens for prefill chunks.
                 if request.spec_token_ids:
@@ -3512,6 +3524,8 @@ class Scheduler(SchedulerInterface):
         return request_id in self.requests
 
     def add_request(self, request: Request) -> None:
+        if request.persistent_session and self.scheduler_config.async_scheduling:
+            raise ValueError("persistent sessions require synchronous scheduling")
         self._idle_step = None
         existing = self.requests.get(request.request_id)
         if existing is not None:
