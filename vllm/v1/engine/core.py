@@ -1901,6 +1901,11 @@ class EngineCoreProc(EngineCore):
 
         waited = False
         while not self.has_work() and self.is_running():
+            expire_sessions = getattr(self.scheduler, "expire_parked_sessions", None)
+            if expire_sessions is not None:
+                expire_sessions()
+                if self.has_work():
+                    break
             # Notify callbacks waiting for engine to become idle.
             self._notify_idle_state_callbacks()
             self._report_idle(True)
@@ -1912,11 +1917,20 @@ class EngineCoreProc(EngineCore):
                     logger.debug("EngineCore waiting for work.")
                     waited = True
             block = self.process_input_queue_block
+            expiry_delay = getattr(
+                self.scheduler, "session_expiry_delay", lambda: None
+            )()
             try:
                 with get_watch_dog().disable():
-                    req = self.input_queue.get(block=block)
+                    req = self.input_queue.get(
+                        block=block, timeout=expiry_delay if block else None
+                    )
+                if expire_sessions is not None:
+                    expire_sessions()
                 self._handle_client_request(*req)
             except queue.Empty:
+                if block and expiry_delay is not None:
+                    continue
                 break
             if not block:
                 break

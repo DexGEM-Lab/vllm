@@ -302,6 +302,9 @@ class SchedulerOutput:
     # Optional scheduling-time snapshot, before worker-side token adjustments.
     iteration_details: IterationDetails | None = None
 
+    # Parked persistent sessions release worker rows but retain KV blocks.
+    parked_req_ids: set[str] | None = None
+
     # Request IDs that are preempted in this step.
     # Only used for v2 model runner.
     preempted_req_ids: set[str] | None = None

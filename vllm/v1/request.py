@@ -257,6 +257,9 @@ class Request:
 
         # Used for streaming
         self.resumable = resumable
+        # Set only by the persistent-session admission path. Legacy streaming
+        # keeps its worker row and admission semantics.
+        self.persistent_session = False
         # None entry in the queue means finished.
         self.streaming_queue: deque[StreamingUpdate | None] | None = None
 

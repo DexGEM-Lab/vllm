@@ -1368,6 +1368,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         for req_id in sorted(finished_req_ids):
             self._remove_request(req_id)
 
+        # Unlike finished requests, these still own their scheduler block
+        # tables. Only release the worker's bounded request row here.
+        parked_req_ids = (scheduler_output.parked_req_ids or set()) - finished_req_ids
+        if self.speculator is not None and parked_req_ids:
+            self.speculator.on_requests_finished(parked_req_ids)
+        for req_id in sorted(parked_req_ids):
+            self._remove_request(req_id)
+
     def free_states(self, scheduler_output: SchedulerOutput) -> None:
         if self.encoder_cache is not None:
             for mm_hash in scheduler_output.free_encoder_mm_hashes:

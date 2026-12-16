@@ -1,0 +1,142 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from collections import deque
+from contextlib import nullcontext
+from queue import Queue
+from unittest.mock import MagicMock, patch
+
+from tests.v1.streaming_input.test_scheduler_streaming import (
+    STOP_TOKEN,
+    DummyRequest,
+    create_scheduler,
+)
+from vllm.v1.core.sched.strict_append import make_strict_append_update
+from vllm.v1.engine.core import EngineCoreProc
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import RequestStatus
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+
+def _park(scheduler, request):
+    scheduler.add_request(request)
+    scheduled = scheduler.schedule()
+    blocks = scheduler.kv_cache_manager.get_blocks(request.request_id).get_block_ids()
+    assert any(blocks)
+    scheduler.update_from_output(
+        scheduled,
+        ModelRunnerOutput(
+            req_ids=[request.request_id],
+            sampled_token_ids=[[STOP_TOKEN]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    assert request.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    return blocks
+
+
+def test_park_releases_row_not_blocks_and_admits_other_request():
+    scheduler = create_scheduler()
+    scheduler.max_num_active_reqs = 1
+    session = DummyRequest("session", prompt_token_ids=[1, 2, 3])
+    session.persistent_session = True
+    blocks = _park(scheduler, session)
+    assert scheduler.kv_cache_manager.get_blocks("session").get_block_ids() == blocks
+    assert scheduler.session_expiry_delay() is not None
+
+    other = DummyRequest("other", resumable=False, prompt_token_ids=[4, 5, 6])
+    scheduler.add_request(other)
+    out = scheduler.schedule()
+    assert out.parked_req_ids == {"session"}
+    assert "other" in out.num_scheduled_tokens
+    assert scheduler.kv_cache_manager.get_blocks("session").get_block_ids() == blocks
+
+    worker = MagicMock()
+    worker.pooling_runner = None
+    worker.speculator = None
+    GPUModelRunner.finish_requests(worker, out)
+    worker._remove_request.assert_called_once_with("session")
+
+
+def test_expiration_hard_closes_and_frees_blocks():
+    scheduler = create_scheduler()
+    scheduler._session_idle_ttl = 0
+    session = DummyRequest("session", prompt_token_ids=[1, 2, 3])
+    session.persistent_session = True
+    _park(scheduler, session)
+    assert scheduler.session_expiry_delay() == 0
+    scheduler.expire_parked_sessions()
+    assert "session" not in scheduler.requests
+    assert not scheduler.kv_cache_manager.get_blocks("session").get_block_ids()[0]
+    assert scheduler.session_expiry_delay() is None
+    assert scheduler._session_evicted[0].status == RequestStatus.FINISHED_ERROR
+
+
+def test_resume_before_worker_park_delivery():
+    scheduler = create_scheduler()
+    session = DummyRequest("session", prompt_token_ids=[1, 2, 3])
+    session.persistent_session = True
+    blocks = _park(scheduler, session)
+    continuation = DummyRequest("session", prompt_token_ids=[1, 2, 3, STOP_TOKEN, 4])
+    update = make_strict_append_update(session, continuation)
+    assert scheduler._update_request_as_session(session, update)
+    out = scheduler.schedule()
+    assert out.parked_req_ids == {"session"}
+    assert out.num_scheduled_tokens["session"] == 2
+    assert scheduler.kv_cache_manager.get_blocks("session").get_block_ids() == blocks
+    assert scheduler.session_expiry_delay() is None
+
+
+def test_parked_budget_evicts_oldest():
+    scheduler = create_scheduler()
+    scheduler._session_max_parked = 1
+    first = DummyRequest("first", prompt_token_ids=[1, 2, 3])
+    first.persistent_session = True
+    _park(scheduler, first)
+    second = DummyRequest("second", prompt_token_ids=[4, 5, 6])
+    second.persistent_session = True
+    _park(scheduler, second)
+    assert "first" not in scheduler.requests
+    assert "second" in scheduler.requests
+    assert first.status == RequestStatus.FINISHED_ERROR
+    assert not scheduler.kv_cache_manager.get_blocks("first").get_block_ids()[0]
+
+
+def test_idle_engine_wakes_for_parked_expiry():
+    core = MagicMock()
+    core._deferred_inputs = deque()
+    core.input_queue = Queue()
+    core.aborts_queue = Queue()
+    core.process_input_queue_block = True
+    core._reported_idle = False
+    core.is_running.return_value = True
+    due = False
+
+    def expire():
+        nonlocal due
+        # The first call prepares the timed wait; the second handles its expiry.
+        if core.scheduler.expire_parked_sessions.call_count >= 2:
+            due = True
+
+    core.scheduler.expire_parked_sessions.side_effect = expire
+    core.scheduler.session_expiry_delay.return_value = 0.001
+    core.has_work.side_effect = lambda: due
+    watchdog = MagicMock()
+    watchdog.disable.return_value = nullcontext()
+    with patch("vllm.v1.engine.core.get_watch_dog", return_value=watchdog):
+        EngineCoreProc._process_input_queue(core)
+    assert due
+    assert core.scheduler.expire_parked_sessions.call_count >= 2
+
+
+def test_legacy_park_still_counts_as_active():
+    scheduler = create_scheduler()
+    scheduler.max_num_active_reqs = 1
+    session = DummyRequest("legacy", prompt_token_ids=[1, 2, 3])
+    _park(scheduler, session)
+    scheduler.add_request(DummyRequest("other", resumable=False, prompt_token_ids=[4]))
+    out = scheduler.schedule()
+    assert not out.parked_req_ids
+    assert "other" not in out.num_scheduled_tokens

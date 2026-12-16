@@ -287,6 +287,12 @@ class Scheduler(SchedulerInterface):
         # Counter for requests waiting for streaming input. Used to calculate
         # number of unfinished requests
         self.num_waiting_for_streaming_input: int = 0
+        # Persistent sessions hold block references, not worker request slots.
+        self._session_parked_deadlines: dict[str, float] = {}
+        self._session_parked_req_ids: set[str] = set()
+        self._session_evicted: list[Request] = []
+        self._session_idle_ttl = 300.0
+        self._session_max_parked = 16
         # Sessions whose streaming update was dropped for exceeding max_model_len.
         self.dropped_streaming_updates: list[Request] = []
 
@@ -1212,9 +1218,13 @@ class Scheduler(SchedulerInterface):
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
             while True:
-                # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
-                # in `running` but still hold a model-runner request slot.
-                num_running = len(self.running) + self.num_waiting_for_streaming_input
+                # Legacy streaming retains worker rows. Persistent sessions
+                # separately release rows while keeping their KV references.
+                num_running = (
+                    len(self.running)
+                    + self.num_waiting_for_streaming_input
+                    - len(self._session_parked_deadlines)
+                )
                 loads_only = (
                     num_running >= self.max_num_active_reqs or token_budget <= 0
                 )
@@ -1975,6 +1985,7 @@ class Scheduler(SchedulerInterface):
             scheduled_encoder_inputs=scheduled_encoder_inputs,
             iteration_details=iteration_details,
             preempted_req_ids=self.reset_preempted_req_ids,
+            parked_req_ids=self._session_parked_req_ids,
             # finished_req_ids is an existing state in the scheduler,
             # instead of being newly scheduled in this step.
             # It contains the request IDs that are finished in between
@@ -2146,6 +2157,7 @@ class Scheduler(SchedulerInterface):
         # the scheduler output.
         self.finished_req_ids = set()
         self.reset_preempted_req_ids = set()
+        self._session_parked_req_ids = set()
 
     def _update_request_as_session(
         self, session: Request, update: StreamingUpdate
@@ -2202,6 +2214,7 @@ class Scheduler(SchedulerInterface):
         session.max_tokens = update.max_tokens
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
+            self._session_parked_deadlines.pop(session.request_id, None)
         session.status = RequestStatus.WAITING
         self._refresh_queued_workload(session)
 
@@ -3002,7 +3015,23 @@ class Scheduler(SchedulerInterface):
             self.async_kv_waiting.remove_requests(stopped_preempted_reqs)
             self.deferred_waiting.difference_update(stopped_preempted_reqs)
         for request in continuing_reqs:
-            self._enqueue_waiting_request(request)
+            # A later stop in the same batch may have evicted this session.
+            if request.request_id in self.requests:
+                self._enqueue_waiting_request(request)
+
+        for request in self._session_evicted:
+            outputs[request.client_index].append(
+                EngineCoreOutput(
+                    request_id=request.request_id,
+                    new_token_ids=[],
+                    finish_reason=request.get_finished_reason(),
+                    error=RequestError(
+                        code="session_expired",
+                        message="Persistent session expired or was evicted",
+                    ),
+                )
+            )
+        self._session_evicted.clear()
 
         request_errors = self.grammar_compile_error_reqs
         self.grammar_compile_error_reqs = {}
@@ -3300,6 +3329,17 @@ class Scheduler(SchedulerInterface):
 
         request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
         self.num_waiting_for_streaming_input += 1
+        if request.persistent_session:
+            if len(self._session_parked_deadlines) >= self._session_max_parked:
+                oldest = min(
+                    self._session_parked_deadlines,
+                    key=self._session_parked_deadlines.__getitem__,
+                )
+                self._evict_parked_sessions([oldest])
+            self._session_parked_deadlines[request.request_id] = (
+                time.monotonic() + self._session_idle_ttl
+            )
+            self._session_parked_req_ids.add(request.request_id)
         return False
 
     def _update_request_with_output(
@@ -3623,6 +3663,7 @@ class Scheduler(SchedulerInterface):
             connector_delay_free_blocks |= ec_delay_free
 
         self.encoder_cache_manager.free(request)
+        self._session_parked_deadlines.pop(request.request_id, None)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         request_id = request.request_id
         self.finished_req_ids.add(request_id)
@@ -3732,8 +3773,28 @@ class Scheduler(SchedulerInterface):
         num_waiting -= self.num_waiting_for_streaming_input
         return num_waiting + num_running
 
+    def session_expiry_delay(self) -> float | None:
+        if not self._session_parked_deadlines:
+            return None
+        return max(0.0, min(self._session_parked_deadlines.values()) - time.monotonic())
+
+    def _evict_parked_sessions(self, request_ids: list[str]) -> None:
+        self._session_evicted.extend(
+            self.finish_requests(request_ids, RequestStatus.FINISHED_ERROR)
+        )
+
+    def expire_parked_sessions(self) -> None:
+        now = time.monotonic()
+        expired = [
+            request_id
+            for request_id, deadline in self._session_parked_deadlines.items()
+            if deadline <= now
+        ]
+        if expired:
+            self._evict_parked_sessions(expired)
+
     def has_finished_requests(self) -> bool:
-        if self.finished_req_ids:
+        if self.finished_req_ids or self._session_parked_req_ids:
             return True
         if self.connector is None:
             return False
