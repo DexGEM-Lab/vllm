@@ -14,6 +14,7 @@ from vllm.v1.request import RequestStatus
 
 def test_persistent_session_never_verifies_drafts():
     scheduler = create_scheduler(num_speculative_tokens=3, async_scheduling=False)
+    scheduler.scheduler_config.enable_session_state_reuse = True
     session = DummyRequest("session", prompt_token_ids=[1, 2, 3], max_tokens=2)
     session.persistent_session = True
     scheduler.add_request(session)
@@ -41,6 +42,7 @@ def test_legacy_session_still_accepts_speculative_tokens():
 
 def test_persistent_session_rejects_async_scheduling():
     scheduler = create_scheduler(async_scheduling=True)
+    scheduler.scheduler_config.enable_session_state_reuse = True
     session = DummyRequest("session", prompt_token_ids=[1, 2, 3])
     session.persistent_session = True
     with pytest.raises(ValueError, match="synchronous scheduling"):

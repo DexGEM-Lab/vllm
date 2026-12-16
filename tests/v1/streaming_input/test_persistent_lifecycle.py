@@ -6,6 +6,8 @@ from contextlib import nullcontext
 from queue import Queue
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from tests.v1.streaming_input.test_scheduler_streaming import (
     STOP_TOKEN,
     DummyRequest,
@@ -23,6 +25,7 @@ from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 def create_scheduler():
     scheduler = create_mock_scheduler()
     scheduler.scheduler_config.async_scheduling = False
+    scheduler.scheduler_config.enable_session_state_reuse = True
     return scheduler
 
 
@@ -95,6 +98,34 @@ def test_resume_before_worker_park_delivery():
     assert out.num_scheduled_tokens["session"] == 2
     assert scheduler.kv_cache_manager.get_blocks("session").get_block_ids() == blocks
     assert scheduler.session_expiry_delay() is None
+
+
+def test_engine_append_requires_exact_full_prefix():
+    scheduler = create_scheduler()
+    session = DummyRequest("session", prompt_token_ids=[1, 2, 3])
+    session.persistent_session = True
+    blocks = _park(scheduler, session)
+    bad = DummyRequest("session", prompt_token_ids=[1, 2, 99, STOP_TOKEN, 4])
+    bad.persistent_session = True
+    with pytest.raises(ValueError, match="strict extension"):
+        scheduler.add_request(bad)
+    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    assert scheduler.kv_cache_manager.get_blocks("session").get_block_ids() == blocks
+    good = DummyRequest("session", prompt_token_ids=[1, 2, 3, STOP_TOKEN, 4])
+    good.persistent_session = True
+    scheduler.add_request(good)
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens["session"] == 2
+    assert session.num_computed_tokens == 5
+
+
+def test_gate_off_rejects_persistent_request():
+    scheduler = create_scheduler()
+    scheduler.scheduler_config.enable_session_state_reuse = False
+    session = DummyRequest("session", prompt_token_ids=[1, 2, 3])
+    session.persistent_session = True
+    with pytest.raises(ValueError, match="disabled"):
+        scheduler.add_request(session)
 
 
 def test_parked_budget_evicts_oldest():

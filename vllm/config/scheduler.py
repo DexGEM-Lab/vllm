@@ -66,6 +66,9 @@ class SchedulerConfig:
     In real usage, this should be set in `EngineArgs.create_engine_config`.
     """
 
+    enable_session_state_reuse: bool = False
+    """Enable experimental strictly-appending persistent sessions."""
+
     max_num_active_seqs: int | None = Field(default=None, ge=1)
     """Maximum number of requests the scheduler admits into RUNNING.
 
@@ -372,6 +375,7 @@ class SchedulerConfig:
             "runner_type",
             "max_num_scheduled_tokens",
             "max_num_active_seqs",
+            "enable_session_state_reuse",
             "max_num_inflight_kv_loads",
             "long_prefill_token_threshold",
             "long_prefill_token_threshold_adaptive",

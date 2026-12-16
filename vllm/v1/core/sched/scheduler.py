@@ -64,6 +64,7 @@ from vllm.v1.core.sched.request_queue import (
     SchedulingPolicy,
     create_request_queue,
 )
+from vllm.v1.core.sched.strict_append import make_strict_append_update
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine import (
@@ -291,6 +292,7 @@ class Scheduler(SchedulerInterface):
         self._session_parked_deadlines: dict[str, float] = {}
         self._session_parked_req_ids: set[str] = set()
         self._session_evicted: list[Request] = []
+        self._expired_session_ids: dict[str, None] = {}
         self._session_idle_ttl = 300.0
         self._session_max_parked = 16
         # Sessions whose streaming update was dropped for exceeding max_model_len.
@@ -3524,11 +3526,29 @@ class Scheduler(SchedulerInterface):
         return request_id in self.requests
 
     def add_request(self, request: Request) -> None:
-        if request.persistent_session and self.scheduler_config.async_scheduling:
-            raise ValueError("persistent sessions require synchronous scheduling")
+        if request.persistent_session:
+            if not self.scheduler_config.enable_session_state_reuse:
+                raise ValueError("session state reuse is disabled")
+            if self.scheduler_config.async_scheduling:
+                raise ValueError("persistent sessions require synchronous scheduling")
+            if request.request_id in self._expired_session_ids:
+                raise ValueError("persistent session expired")
         self._idle_step = None
         existing = self.requests.get(request.request_id)
         if existing is not None:
+            if existing.persistent_session and request.resumable:
+                if not request.persistent_session:
+                    raise ValueError("persistent continuation missing session marker")
+                if existing.status != RequestStatus.WAITING_FOR_STREAMING_REQ:
+                    raise ValueError("persistent session is not parked")
+                if (
+                    request.num_prompt_tokens + self.num_sampled_tokens_per_step
+                    > self.max_model_len
+                ):
+                    raise ValueError("persistent continuation exceeds max_model_len")
+                update = make_strict_append_update(existing, request)
+                self._update_request_as_session(existing, update)
+                return
             update = StreamingUpdate.from_request(request)
             if existing.status != RequestStatus.WAITING_FOR_STREAMING_REQ:
                 assert existing.streaming_queue is not None, "duplicate request id"
@@ -3793,9 +3813,12 @@ class Scheduler(SchedulerInterface):
         return max(0.0, min(self._session_parked_deadlines.values()) - time.monotonic())
 
     def _evict_parked_sessions(self, request_ids: list[str]) -> None:
-        self._session_evicted.extend(
-            self.finish_requests(request_ids, RequestStatus.FINISHED_ERROR)
-        )
+        evicted = self.finish_requests(request_ids, RequestStatus.FINISHED_ERROR)
+        self._session_evicted.extend(evicted)
+        for request in evicted:
+            self._expired_session_ids[request.request_id] = None
+        while len(self._expired_session_ids) > 4096:
+            self._expired_session_ids.pop(next(iter(self._expired_session_ids)))
 
     def expire_parked_sessions(self) -> None:
         now = time.monotonic()

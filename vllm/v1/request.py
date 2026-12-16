@@ -87,6 +87,7 @@ class Request:
         abort_immediately: bool = False,
         kv_hints: KvHintsEnvelope | None = None,
         block_hashes: list["BlockHash"] | None = None,
+        persistent_session: bool = False,
     ) -> None:
         self.request_id = request_id
         self.client_index = client_index
@@ -259,7 +260,7 @@ class Request:
         self.resumable = resumable
         # Set only by the persistent-session admission path. Legacy streaming
         # keeps its worker row and admission semantics.
-        self.persistent_session = False
+        self.persistent_session = persistent_session
         # None entry in the queue means finished.
         self.streaming_queue: deque[StreamingUpdate | None] | None = None
 
@@ -296,6 +297,7 @@ class Request:
             reasoning_parser_kwargs=request.reasoning_parser_kwargs,
             abort_immediately=request.abort_immediately,
             block_hashes=block_hashes,
+            persistent_session=request.persistent_session,
         )
 
     def append_output_token_ids(

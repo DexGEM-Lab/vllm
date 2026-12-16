@@ -2086,7 +2086,23 @@ class EngineCoreProc(EngineCore):
             req, request_wave = request
             if self._reject_add_in_shutdown(req) or self._reject_add_while_paused(req):
                 return
-            self.add_request(req, request_wave)
+            try:
+                self.add_request(req, request_wave)
+            except ValueError as error:
+                # A bad strict append is a request error, not an engine failure.
+                # The session is closed so a failed continuation cannot silently
+                # fall back to a fresh request under the same identity.
+                if not req.persistent_session:
+                    raise
+                self.scheduler.finish_requests(
+                    req.request_id, RequestStatus.FINISHED_ERROR
+                )
+                self._send_finish_outputs_to_client(
+                    [req.request_id],
+                    req.client_index,
+                    FinishReason.ERROR,
+                    RequestError(code="validation_error", message=str(error)),
+                )
         elif request_type == EngineCoreRequestType.ABORT:
             self.abort_requests(request)
         elif request_type == EngineCoreRequestType.UTILITY:

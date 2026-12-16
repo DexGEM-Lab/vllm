@@ -458,6 +458,7 @@ class AsyncLLM(EngineClient):
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
         kv_hints: KvHintsEnvelope | None = None,
+        persistent_session: bool = False,
     ) -> RequestOutputCollector:
         """Add new request to the AsyncLLM."""
         if self.errored:
@@ -497,7 +498,11 @@ class AsyncLLM(EngineClient):
                 data_parallel_rank,
                 session_id,
                 kv_hints,
+                persistent_session,
             )
+
+        if persistent_session:
+            raise VLLMValidationError("persistent sessions require streaming input")
 
         # Convert Input --> Request.
         if isinstance(prompt, EngineCoreRequest):
@@ -645,7 +650,13 @@ class AsyncLLM(EngineClient):
         data_parallel_rank: int | None = None,
         session_id: str | None = None,
         kv_hints: KvHintsEnvelope | None = None,
+        persistent_session: bool = False,
     ) -> RequestOutputCollector:
+        if (
+            persistent_session
+            and not self.vllm_config.scheduler_config.enable_session_state_reuse
+        ):
+            raise VLLMValidationError("session state reuse is disabled")
         self._validate_resumable_request()
         self._validate_streaming_input_sampling_params(sampling_params)
 
@@ -708,6 +719,7 @@ class AsyncLLM(EngineClient):
                         **inputs,  # type: ignore[arg-type]
                     )
                     req.external_req_id = request_id
+                    req.persistent_session = persistent_session
                     if req.prompt_embeds is not None:
                         raise VLLMValidationError(
                             "prompt_embeds not supported for streaming inputs"
@@ -789,6 +801,7 @@ class AsyncLLM(EngineClient):
         kv_hints: KvHintsEnvelope | None = None,
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
+        persistent_session: bool = False,
     ) -> AsyncGenerator[RequestOutput, None]:
         """Main function called by the API server to kick off a request
             * 1) Making an AsyncStream corresponding to the Request.
@@ -831,6 +844,7 @@ class AsyncLLM(EngineClient):
                 prompt_text=prompt_text,
                 reasoning_ended=reasoning_ended,
                 reasoning_parser_kwargs=reasoning_parser_kwargs,
+                persistent_session=persistent_session,
             )
 
             # The output_handler task pushes items into the queue.

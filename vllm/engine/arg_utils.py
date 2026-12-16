@@ -607,6 +607,7 @@ class EngineArgs:
     )
     pp_microbatch_min_tokens: int = SchedulerConfig.pp_microbatch_min_tokens
     max_num_seqs: int | None = None
+    enable_session_state_reuse: bool = SchedulerConfig.enable_session_state_reuse
     max_num_active_seqs: int | None = SchedulerConfig.max_num_active_seqs
     max_num_inflight_kv_loads: int | None = SchedulerConfig.max_num_inflight_kv_loads
     max_async_kv_loads_per_step: int | None = (
@@ -1809,6 +1810,10 @@ class EngineArgs:
             },
         )
         scheduler_group.add_argument(
+            "--enable-session-state-reuse",
+            **scheduler_kwargs["enable_session_state_reuse"],
+        )
+        scheduler_group.add_argument(
             "--max-num-active-seqs",
             **scheduler_kwargs["max_num_active_seqs"],
         )
@@ -2762,8 +2767,27 @@ class EngineArgs:
         assert model_config.max_model_len is not None, (
             "max_model_len must be set by this point"
         )
+        if self.enable_session_state_reuse:
+            if self.async_scheduling:
+                raise ValueError("session state reuse requires --no-async-scheduling")
+            self.async_scheduling = False
+            if (
+                self.tensor_parallel_size != 1
+                or self.pipeline_parallel_size != 1
+                or self.data_parallel_size != 1
+                or self.kv_transfer_config is not None
+                or self.ec_transfer_config is not None
+                or self.use_replayssm
+                or self.kv_offloading_size
+                or self.cpu_offload_gb
+            ):
+                raise ValueError(
+                    "session state reuse requires TP=PP=DP=1 and no "
+                    "connectors, ReplaySSM or offload"
+                )
         scheduler_config = SchedulerConfig(
             runner_type=model_config.runner_type,
+            enable_session_state_reuse=self.enable_session_state_reuse,
             max_num_batched_tokens=self.max_num_batched_tokens,
             max_num_scheduled_tokens=self.max_num_scheduled_tokens,
             max_num_seqs=self.max_num_seqs,
