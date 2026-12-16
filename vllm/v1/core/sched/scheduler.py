@@ -3542,6 +3542,9 @@ class Scheduler(SchedulerInterface):
                 raise ValueError("session state reuse is disabled")
             if self.scheduler_config.async_scheduling:
                 raise ValueError("persistent sessions require synchronous scheduling")
+            # An append can arrive while the engine is busy; expire before
+            # looking up its prior request, not only on idle timer wakeup.
+            self.expire_parked_sessions()
             # A persistent session owns its blocks rather than adopting APC.
             # This also makes APC cached-token accounting unambiguous on replay.
             request.prefix_cache_hit_limit = 0

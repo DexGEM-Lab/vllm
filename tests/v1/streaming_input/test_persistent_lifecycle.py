@@ -91,6 +91,21 @@ def test_expiration_hard_closes_and_frees_blocks():
         scheduler.add_request(stale)
 
 
+def test_append_after_deadline_expires_before_lookup():
+    scheduler = create_scheduler()
+    scheduler._session_idle_ttl = 0
+    session = DummyRequest("session", prompt_token_ids=[1, 2, 3])
+    session.persistent_session = True
+    _park(scheduler, session)
+    stale = DummyRequest("session", prompt_token_ids=[1, 2, 3, STOP_TOKEN, 4])
+    stale.persistent_session = True
+    stale.session_append = True
+    with pytest.raises(ValueError, match="expired or not found"):
+        scheduler.add_request(stale)
+    assert "session" not in scheduler.requests
+    assert not scheduler.kv_cache_manager.get_blocks("session").get_block_ids()[0]
+
+
 def test_resume_before_worker_park_delivery():
     scheduler = create_scheduler()
     session = DummyRequest("session", prompt_token_ids=[1, 2, 3])
@@ -191,8 +206,8 @@ def test_idle_engine_wakes_for_parked_expiry():
 
     def expire():
         nonlocal due
-        # The first call prepares the timed wait; the second handles its expiry.
-        if core.scheduler.expire_parked_sessions.call_count >= 2:
+        # The first two calls enter the timed wait; the third handles expiry.
+        if core.scheduler.expire_parked_sessions.call_count >= 3:
             due = True
 
     core.scheduler.expire_parked_sessions.side_effect = expire
@@ -203,7 +218,17 @@ def test_idle_engine_wakes_for_parked_expiry():
     with patch("vllm.v1.engine.core.get_watch_dog", return_value=watchdog):
         EngineCoreProc._process_input_queue(core)
     assert due
-    assert core.scheduler.expire_parked_sessions.call_count >= 2
+    assert core.scheduler.expire_parked_sessions.call_count >= 3
+
+
+def test_busy_engine_checks_parked_expiry():
+    core = MagicMock()
+    core._deferred_inputs = deque()
+    core.input_queue = Queue()
+    core._reported_idle = False
+    core.has_work.return_value = True
+    EngineCoreProc._process_input_queue(core)
+    core.scheduler.expire_parked_sessions.assert_called_once()
 
 
 def test_legacy_park_still_counts_as_active():

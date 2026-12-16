@@ -1899,9 +1899,13 @@ class EngineCoreProc(EngineCore):
         while self._deferred_inputs:
             self._handle_client_request(*self._deferred_inputs.popleft())
 
+        # Expire parked sessions even while other requests keep the engine
+        # continuously busy; the timed wait below handles an idle engine.
+        expire_sessions = getattr(self.scheduler, "expire_parked_sessions", None)
+        if expire_sessions is not None:
+            expire_sessions()
         waited = False
         while not self.has_work() and self.is_running():
-            expire_sessions = getattr(self.scheduler, "expire_parked_sessions", None)
             if expire_sessions is not None:
                 expire_sessions()
                 if self.has_work():
