@@ -111,4 +111,9 @@ async def create_batch_chat_completion(
 
 
 def attach_router(app: FastAPI):
+    from vllm.entrypoints.openai.chat_completion.session_router import (
+        router as session_router,
+    )
+
     app.include_router(router)
+    app.include_router(session_router)
