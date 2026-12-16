@@ -2221,7 +2221,9 @@ class Scheduler(SchedulerInterface):
         session.num_prompt_tokens = len(session.prompt_token_ids)
         session.arrival_time = update.arrival_time
         session.sampling_params = update.sampling_params
-        session.prefix_cache_hit_limit = session.get_prefix_cache_hit_limit()
+        session.prefix_cache_hit_limit = (
+            0 if session.persistent_session else session.get_prefix_cache_hit_limit()
+        )
         session.max_tokens = update.max_tokens
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
@@ -3541,6 +3543,9 @@ class Scheduler(SchedulerInterface):
                 raise ValueError("persistent sessions require synchronous scheduling")
             if request.request_id in self._expired_session_ids:
                 raise ValueError("persistent session expired")
+            # A persistent session owns its blocks rather than adopting APC.
+            # This also makes APC cached-token accounting unambiguous on replay.
+            request.prefix_cache_hit_limit = 0
         self._idle_step = None
         existing = self.requests.get(request.request_id)
         if existing is not None:

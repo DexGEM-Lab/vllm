@@ -54,6 +54,7 @@ def test_park_releases_row_not_blocks_and_admits_other_request():
     session = DummyRequest("session", prompt_token_ids=[1, 2, 3])
     session.persistent_session = True
     blocks = _park(scheduler, session)
+    assert session.prefix_cache_hit_limit == 0
     assert scheduler.kv_cache_manager.get_blocks("session").get_block_ids() == blocks
     assert scheduler.session_expiry_delay() is not None
 
@@ -114,6 +115,7 @@ def test_engine_append_requires_exact_full_prefix():
     good = DummyRequest("session", prompt_token_ids=[1, 2, 3, STOP_TOKEN, 4])
     good.persistent_session = True
     scheduler.add_request(good)
+    assert session.prefix_cache_hit_limit == 0
     out = scheduler.schedule()
     assert out.num_scheduled_tokens["session"] == 2
     assert session.num_computed_tokens == 5
