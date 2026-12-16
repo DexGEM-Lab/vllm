@@ -34,6 +34,20 @@ def make_slot_mappings(
 class BlockTables:
     # Set by the elastic EP warmup so KV writes land in the null block.
     redirect_writes_to_null_block = False
+    retired_request_mask: torch.Tensor | None = None
+
+    def mask_retired_requests(self, idx_mapping: torch.Tensor) -> torch.Tensor:
+        if self.retired_request_mask is None:
+            return idx_mapping
+        result = torch.empty_like(idx_mapping)
+        _mask_retired_requests_kernel[(triton.cdiv(idx_mapping.numel(), 256),)](
+            idx_mapping,
+            self.retired_request_mask,
+            result,
+            idx_mapping.numel(),
+            BLOCK=256,
+        )
+        return result
 
     def __init__(
         self,
@@ -196,6 +210,7 @@ class BlockTables:
         if not mask_sliding_window:
             # Unused by the kernel; any int32 tensor satisfies the signature.
             num_computed_tokens = self.sliding_window_reach
+        idx_mapping = self.mask_retired_requests(idx_mapping)
         num_reqs = idx_mapping.shape[0]
         num_rows = num_reqs_padded
         if out is None:
@@ -249,6 +264,7 @@ class BlockTables:
     ) -> torch.Tensor:
         if self.num_kv_cache_groups == 0:
             return (self.slot_mappings if out is None else out)[:, :num_tokens_padded]
+        idx_mapping = self.mask_retired_requests(idx_mapping)
         num_reqs = idx_mapping.shape[0]
         num_groups = self.num_kv_cache_groups
         slot_mappings = self.slot_mappings if out is None else out
@@ -285,6 +301,18 @@ class BlockTables:
 
 
 @triton.jit(do_not_specialize=["num_reqs"])
+def _mask_retired_requests_kernel(
+    mapping, retired, result, num_reqs, BLOCK: tl.constexpr
+):
+    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    slots = tl.load(mapping + rows, mask=rows < num_reqs, other=-1)
+    inactive = tl.load(
+        retired + slots, mask=(rows < num_reqs) & (slots >= 0), other=True
+    )
+    tl.store(result + rows, tl.where(inactive, -1, slots), mask=rows < num_reqs)
+
+
+@triton.jit(do_not_specialize=["num_reqs"])
 def _gather_block_tables_kernel(
     batch_idx_to_req_idx,  # [batch_size]
     src_block_table_ptrs,  # [num_kv_cache_groups]
@@ -316,6 +344,13 @@ def _gather_block_tables_kernel(
         return
 
     req_idx = tl.load(batch_idx_to_req_idx + batch_idx)
+    if req_idx < 0:
+        # An async session step already queued behind its terminal sample.
+        # It must never read or overwrite that session's retained pages.
+        for i in tl.range(0, max_num_blocks, BLOCK_SIZE):
+            offset = i + tl.arange(0, BLOCK_SIZE)
+            tl.store(dst_row_ptr + offset, 0, mask=offset < max_num_blocks)
+        return
     group_num_blocks_ptr = num_blocks_ptr + group_id * num_blocks_stride
     num_blocks = tl.load(group_num_blocks_ptr + req_idx)
 

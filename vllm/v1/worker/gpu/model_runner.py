@@ -326,6 +326,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             use_dense_all_token_ids=use_dense_all_token_ids,
         )
 
+        self.session_state = None
+        if self.scheduler_config.enable_session_state_reuse:
+            from vllm.v1.worker.gpu.session_state import PersistentSessionState
+
+            self.session_state = PersistentSessionState(
+                self.max_num_reqs, self.vocab_size, self.max_model_len, self.device
+            )
+
         # Speculative decoding.
         self.speculator = None
         self.use_aux_hidden_state_outputs = False
@@ -406,6 +414,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
         self.req_states.max_model_len = max_model_len
+        if self.session_state is not None:
+            self.session_state.max_model_len = max_model_len
         if self.speculator is not None:
             self.speculator.update_max_model_len(max_model_len)
 
@@ -1341,6 +1351,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.model_state.park_request(req_id, req_index)
         elif not park:
             self.model_state.remove_request(req_id)
+        if self.session_state is not None:
+            self.session_state.request_ids.discard(req_id)
         self.draft_tokens_handler.discard(req_id)
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
@@ -1401,7 +1413,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # chunk. Remove old state so it can be cleanly re-added below
             # with the updated prompt_token_ids and mm_features.
             if req_id in self.req_states.req_id_to_index:
-                self._remove_request(req_id, park=True)
+                self._remove_request(req_id, park=new_req_data.persistent_session)
 
             prompt_len = new_req_data.prompt_len
             sampling_params = new_req_data.sampling_params
@@ -1413,6 +1425,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
             )
             req_index = self.req_states.req_id_to_index[req_id]
+            if self.session_state is not None:
+                self.session_state.add_request(req_index, new_req_data)
             if self.adaptive_verification is not None:
                 self.adaptive_verification.add_request(req_index)
             if self.speculator is not None:
@@ -1789,6 +1803,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.pcp_manager is not None:
             return self.pcp_manager.prepare_attn(input_batch)
 
+        if self.session_state is not None:
+            self.block_tables.retired_request_mask = (
+                self.session_state.retired
+                if not self.session_state.request_ids.isdisjoint(input_batch.req_ids)
+                else None
+            )
         # Block tables: num_kv_cache_groups x [num_reqs_padded, max_num_blocks].
         block_tables = self.block_tables.gather_block_tables(
             input_batch.idx_mapping,
@@ -1917,6 +1937,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Drafts received from the last PP rank (non-last ranks only).
         draft_tokens: torch.Tensor | None = None,
     ) -> None:
+        if self.session_state is not None:
+            idx_mapping = self.block_tables.mask_retired_requests(idx_mapping)
         # Update the number of computed tokens.
         output_bin_counts = None
         if self.is_last_pp_rank:
@@ -2071,8 +2093,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # boundaries before the forward. Runs only on real batches, and
             # before model_state.prepare_attn gathers num_accepted_tokens so the
             # boundary reset is visible to the attention metadata.
+            state_batch = input_batch
+            if self.block_tables.retired_request_mask is not None:
+                state_batch = replace(
+                    input_batch,
+                    idx_mapping=self.block_tables.mask_retired_requests(
+                        input_batch.idx_mapping
+                    ),
+                )
             self.model_state.preprocess_state(
-                input_batch,
+                state_batch,
                 block_tables,
                 self.kv_cache_config,
                 self.req_states.num_computed_tokens.gpu,
@@ -2452,6 +2482,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             hidden_states, input_batch, grammar_output
         )
 
+        terminal_sessions = None
+        if self.block_tables.retired_request_mask is not None:
+            assert self.session_state is not None
+            terminal_sessions = self.session_state.clamp_samples(
+                input_batch.idx_mapping,
+                sampler_output.sampled_token_ids,
+                num_sampled,
+                num_rejected,
+                self.req_states.total_len.gpu,
+            )
+
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
             self.pp_handler.broadcast(
@@ -2593,6 +2634,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Drafts aren't used when none were proposed this step (e.g. skip_drafts).
             if self.pp_handler is not None and num_spec_tokens > 0:
                 self.pp_handler.broadcast_drafts(draft_tokens)
+
+        if terminal_sessions is not None:
+            assert self.session_state is not None
+            self.session_state.commit_terminal(
+                input_batch.idx_mapping, terminal_sessions
+            )
 
         if defer_kv_finalize:
             self.kv_connector.finalize_step()

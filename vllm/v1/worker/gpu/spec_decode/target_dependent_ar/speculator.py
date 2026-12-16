@@ -470,7 +470,9 @@ def _prepare_prefill_inputs_kernel(
 
     # Get the true query length and next token after accounting for rejected tokens.
     num_rejected = tl.load(num_rejected_ptr + req_idx)
-    query_len -= num_rejected
+    # A session lookahead step fenced after its terminal sample rejects the
+    # complete query. Its null-page draft must still use an in-bounds row.
+    query_len = tl.maximum(query_len - num_rejected, 1)
 
     num_sampled = tl.load(num_sampled_ptr + req_idx)
     if num_sampled > 0:

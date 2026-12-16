@@ -59,6 +59,7 @@ class NewRequestData:
     prompt_embeds_offset: int = 0
     # DeepSeek-V4.1 only: SWA bounded replay; see Request.replay_start.
     replay_start: int = 0
+    persistent_session: bool = False
 
     @classmethod
     def from_request(
@@ -94,6 +95,7 @@ class NewRequestData:
             prompt_embeds_offset=offset,
             prefill_token_ids=prefill_token_ids,
             replay_start=request.replay_start,
+            persistent_session=request.persistent_session,
         )
 
     def __setstate__(self, state: dict) -> None:

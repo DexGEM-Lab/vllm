@@ -3477,7 +3477,10 @@ class Scheduler(SchedulerInterface):
                 assert params is not None
                 limit = max(request.max_tokens - request.num_output_tokens - 1, 0)
                 for i, token in enumerate(spec_token_ids):
-                    if token == params.eos_token_id or token in params.stop_token_ids_set:
+                    if (
+                        token == params.eos_token_id
+                        or token in params.stop_token_ids_set
+                    ):
                         limit = min(limit, i)
                         break
                 spec_token_ids = spec_token_ids[:limit]
@@ -3541,8 +3544,12 @@ class Scheduler(SchedulerInterface):
                 raise ValueError("persistent sessions require resumable requests")
             if not self.scheduler_config.enable_session_state_reuse:
                 raise ValueError("session state reuse is disabled")
-            if self.scheduler_config.async_scheduling:
-                raise ValueError("persistent sessions require synchronous scheduling")
+            if request.sampling_params is not None and (
+                request.sampling_params.repetition_detection is not None
+            ):
+                raise ValueError(
+                    "persistent sessions do not support repetition detection"
+                )
             # An append can arrive while the engine is busy; expire before
             # looking up its prior request, not only on idle timer wakeup.
             self.expire_parked_sessions()

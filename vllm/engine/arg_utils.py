@@ -2342,6 +2342,39 @@ class EngineArgs:
             config = dataclasses.replace(config, log_level=self.log_level)
         return config
 
+    def _validate_session_state_reuse(
+        self, model_config: ModelConfig, speculative_config: SpeculativeConfig | None
+    ) -> None:
+        if not self.enable_session_state_reuse:
+            return
+        if (
+            model_config.is_hybrid
+            and speculative_config is not None
+            and speculative_config.num_speculative_tokens > 0
+            and not self.enable_prefix_caching
+        ):
+            raise ValueError(
+                "--enable-session-state-reuse with a hybrid model and speculative "
+                "decoding requires --enable-prefix-caching (prefix caching is "
+                "disabled): accepted-slot to neutral-state normalization relies "
+                "on the aligned hybrid prefix-cache state-copy context; resuming "
+                "without it would be silently incorrect"
+            )
+        if (
+            self.tensor_parallel_size != 1
+            or self.pipeline_parallel_size != 1
+            or self.data_parallel_size != 1
+            or self.kv_transfer_config is not None
+            or self.ec_transfer_config is not None
+            or self.use_replayssm
+            or self.kv_offloading_size
+            or self.cpu_offload_gb
+        ):
+            raise ValueError(
+                "session state reuse requires TP=PP=DP=1 and no "
+                "connectors, ReplaySSM or offload"
+            )
+
     def create_engine_config(
         self,
         usage_context: UsageContext | None = None,
@@ -2767,24 +2800,7 @@ class EngineArgs:
         assert model_config.max_model_len is not None, (
             "max_model_len must be set by this point"
         )
-        if self.enable_session_state_reuse:
-            if self.async_scheduling:
-                raise ValueError("session state reuse requires --no-async-scheduling")
-            self.async_scheduling = False
-            if (
-                self.tensor_parallel_size != 1
-                or self.pipeline_parallel_size != 1
-                or self.data_parallel_size != 1
-                or self.kv_transfer_config is not None
-                or self.ec_transfer_config is not None
-                or self.use_replayssm
-                or self.kv_offloading_size
-                or self.cpu_offload_gb
-            ):
-                raise ValueError(
-                    "session state reuse requires TP=PP=DP=1 and no "
-                    "connectors, ReplaySSM or offload"
-                )
+        self._validate_session_state_reuse(model_config, speculative_config)
         scheduler_config = SchedulerConfig(
             runner_type=model_config.runner_type,
             enable_session_state_reuse=self.enable_session_state_reuse,

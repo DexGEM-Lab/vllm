@@ -232,6 +232,11 @@ class MambaHybridModelState(DefaultModelState):
         # This decision kernel fast-exits per request when no block boundary is
         # crossed. Avoiding the launch would require a CPU sync under async
         # scheduling.
+        normalize_prefill = None
+        if self.scheduler_config.enable_session_state_reuse and input_batch.has_prefill:
+            normalize_prefill = async_tensor_h2d(
+                input_batch.is_prefilling_np, device=self.device, dtype=torch.bool
+            )
         block = 256
         grid = (triton.cdiv(num_reqs, block),)
         preprocess_mamba_align_fused_kernel[grid](
@@ -245,6 +250,7 @@ class MambaHybridModelState(DefaultModelState):
             num_reqs,
             BLOCK_SIZE=block,
             MAMBA_BLOCK_SIZE=ctx.block_size,
+            normalize_prefill_ptr=normalize_prefill,
         )
 
         ctx.run_fused_precopy(
@@ -253,6 +259,7 @@ class MambaHybridModelState(DefaultModelState):
             self._mamba_src_col_gpu,
             self._mamba_src_off_gpu,
             input_batch.idx_mapping,
+            normalize_prefill=normalize_prefill,
         )
         if replayssm is not None:
             # After the pre-copy, which also reads the null block for a missing

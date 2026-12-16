@@ -526,6 +526,7 @@ def preprocess_mamba_align_fused_kernel(
     BLOCK_SIZE: tl.constexpr,
     MAMBA_BLOCK_SIZE: tl.constexpr,
     HAS_IDX_MAPPING: tl.constexpr = True,
+    normalize_prefill_ptr=None,
 ):
     """Fused align preprocess: emit the pre-copy src column/offset AND advance
     state_idx in a single launch (V2 align).
@@ -562,7 +563,12 @@ def preprocess_mamba_align_fused_kernel(
     computed_after = num_computed + query_end - query_start
     new_state_idx = (computed_after + MAMBA_BLOCK_SIZE - 1) // MAMBA_BLOCK_SIZE - 1
     tl.store(state_idx_ptr + req_indices, new_state_idx, mask=mask)
-    should_reset = (state_idx >= 0) & (state_idx != new_state_idx)
+    normalize = tl.full((BLOCK_SIZE,), False, tl.int1)
+    if normalize_prefill_ptr is not None:
+        normalize = tl.load(normalize_prefill_ptr + offsets, mask=mask, other=False)
+    # Prefill kernels read the neutral slot rather than a speculative offset.
+    # The pre-copy below materializes that slot even without a block crossing.
+    should_reset = (state_idx >= 0) & ((state_idx != new_state_idx) | normalize)
     tl.store(num_accepted_tokens_ptr + req_indices, 1, mask=mask & should_reset)
 
 
@@ -593,6 +599,7 @@ def precopy_mamba_align_fused_kernel(
     # TEMPORAL_TILES: see postprocess_mamba_fused_kernel. Default 1 preserves
     # the 2D-grid contract; > 1 requires a 3D grid.
     TEMPORAL_TILES: tl.constexpr = 1,
+    normalize_prefill_ptr=None,
 ):
     """Pre-copy mamba state across block boundaries.
 
@@ -621,13 +628,16 @@ def precopy_mamba_align_fused_kernel(
 
     src_col = tl.load(src_col_ptr + req_idx)
     dst_col = tl.load(mamba_state_idx_ptr + req_idx)
-    # Fresh state, or still writing the same block: kernels locate the initial
-    # state in-block via num_accepted (preserved when no boundary is crossed),
-    # so there is nothing to copy.
-    if src_col < 0 or src_col == dst_col:
+    token_bias = tl.load(token_bias_ptr + req_idx)
+    normalize = False
+    if normalize_prefill_ptr is not None:
+        normalize = tl.load(normalize_prefill_ptr + batch_idx)
+    # Decode kernels locate their initial state via num_accepted. Multi-token
+    # prefill does not, so a decode->prefill transition must also copy a
+    # non-neutral accepted slot back to the same block's neutral slot.
+    if src_col < 0 or (src_col == dst_col and not (normalize and token_bias > 0)):
         return
 
-    token_bias = tl.load(token_bias_ptr + req_idx)
     if ZERO_TEMPORAL_TOKEN_BIAS:
         conv_width = tl.load(state_conv_widths_ptr + state_idx)
         token_bias = tl.where(conv_width > 0, token_bias, 0)
@@ -1166,6 +1176,7 @@ class MambaSpecDecodeGPUContext:
         src_col_gpu: torch.Tensor,
         token_bias_gpu: torch.Tensor,
         idx_mapping: torch.Tensor | None,
+        normalize_prefill: torch.Tensor | None = None,
     ) -> None:
         """Pre-copy each request's previous running block into its new window
         block before the forward pass (align boundary migration).
@@ -1177,6 +1188,8 @@ class MambaSpecDecodeGPUContext:
             token_bias_gpu: [max_reqs] accepted-token bias (num_accepted - 1).
             idx_mapping: optional [num_reqs] batch_idx -> req_state_idx.
                 None means batch order already equals request state order.
+            normalize_prefill: Optional batch-order mask: materialize the
+                accepted state at the neutral slot even inside the same block.
 
         """
         if num_reqs == 0 or not self.is_initialized:
@@ -1204,6 +1217,7 @@ class MambaSpecDecodeGPUContext:
             HAS_IDX_MAPPING=idx_mapping is not None,
             ZERO_TEMPORAL_TOKEN_BIAS=self.replayssm is not None,
             TEMPORAL_TILES=_TEMPORAL_TILES,
+            normalize_prefill_ptr=normalize_prefill,
         )
 
     def run_fused_postprocess_align(
