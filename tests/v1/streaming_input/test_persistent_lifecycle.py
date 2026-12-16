@@ -117,6 +117,20 @@ def test_engine_append_requires_exact_full_prefix():
     out = scheduler.schedule()
     assert out.num_scheduled_tokens["session"] == 2
     assert session.num_computed_tokens == 5
+    outputs = scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=["session"],
+            sampled_token_ids=[[5]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    assert outputs[session.client_index].outputs[0].session_reused_tokens == 3
+    scheduler.running.remove(session)
+    scheduler._preempt_request(session, timestamp=0.0)
+    assert session.session_reused_tokens == 0
 
 
 def test_gate_off_rejects_persistent_request():

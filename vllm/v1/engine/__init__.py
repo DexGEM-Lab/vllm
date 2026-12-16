@@ -363,6 +363,8 @@ class EngineCoreOutput(
     watermarking: bool | None = None
 
     aux_objects: list[tuple[str, int, int]] | None = None
+    # Actual live-session frontier reused for this turn, not APC hits.
+    session_reused_tokens: int | None = None
 
     @property
     def finished(self) -> bool:

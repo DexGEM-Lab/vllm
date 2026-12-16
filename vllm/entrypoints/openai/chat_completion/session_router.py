@@ -153,6 +153,7 @@ async def append(raw_request: Request) -> StreamingResponse:
     async def generate() -> AsyncGenerator[str, None]:
         completed = False
         output_tokens = 0
+        reused_tokens: int | None = None
         try:
             await session.inputs.put(
                 StreamingInput(prompt=engine_input, sampling_params=sampling_params)
@@ -163,6 +164,8 @@ async def append(raw_request: Request) -> StreamingResponse:
                     raise RuntimeError("persistent session closed")
                 if isinstance(result, Exception):
                     raise result
+                if result.num_session_reused_tokens is not None:
+                    reused_tokens = result.num_session_reused_tokens
                 for choice in result.outputs:
                     output_tokens += len(choice.token_ids)
                     chunk = {
@@ -179,6 +182,10 @@ async def append(raw_request: Request) -> StreamingResponse:
                     }
                     yield _event(chunk)
                     if choice.finish_reason is not None:
+                        if reused_tokens is None:
+                            raise RuntimeError(
+                                "engine omitted session reuse accounting"
+                            )
                         session.accepted_tokens = prompt_len + output_tokens
                         new_prompt_tokens = prompt_len - previous_tokens
                         yield _event(
@@ -189,9 +196,7 @@ async def append(raw_request: Request) -> StreamingResponse:
                                     "completion_tokens": output_tokens,
                                     "total_tokens": new_prompt_tokens + output_tokens,
                                     "prompt_tokens_details": {"cached_tokens": 0},
-                                    "reused_session_tokens": max(
-                                        0, previous_tokens - 1
-                                    ),
+                                    "reused_session_tokens": reused_tokens,
                                 },
                             }
                         )

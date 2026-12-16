@@ -2103,6 +2103,7 @@ class Scheduler(SchedulerInterface):
         self._inflight_prefills.discard(request)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
+        request.session_reused_tokens = 0
         if request.spec_token_ids:
             request.spec_token_ids = []
         # Async scheduling: mark all in-flight output as stale. Its tokens are
@@ -2211,6 +2212,8 @@ class Scheduler(SchedulerInterface):
                 )
             session.mm_features.extend(update.mm_features)
 
+        if session.persistent_session:
+            session.session_reused_tokens = session.num_computed_tokens
         session._all_token_ids.extend(update.prompt_token_ids or ())
         session.prompt_token_ids.extend(update.prompt_token_ids or ())
         # Update block hashes for the new tokens.
@@ -3006,6 +3009,11 @@ class Scheduler(SchedulerInterface):
                         num_nans_in_logits=request.num_nans_in_logits,
                         watermarking=watermarking,
                         aux_objects=aux_objects,
+                        session_reused_tokens=(
+                            request.session_reused_tokens
+                            if request.persistent_session
+                            else None
+                        ),
                     )
                 )
             else:

@@ -232,6 +232,7 @@ class RequestState:
         self.queue = queue
         self.num_cached_tokens = 0
         self.num_cache_creation_tokens = 0
+        self.num_session_reused_tokens: int | None = None
         self.remote_prefill_cached_tokens = remote_prefill_cached_tokens
         # Per-sequence spec-decode accumulator; arrives once (on finish) via
         # EngineCoreOutput, then attached to this sequence's CompletionOutput.
@@ -506,6 +507,7 @@ class RequestState:
             ec_transfer_params=ec_transfer_params,
             num_cached_tokens=num_cached_tokens,
             num_cache_creation_tokens=num_cache_creation_tokens,
+            num_session_reused_tokens=self.num_session_reused_tokens,
             metrics=copy.copy(self.stats),
         )
 
@@ -818,6 +820,10 @@ class OutputProcessor:
                 req_state, engine_core_output, engine_core_timestamp, iteration_stats
             )
 
+            if engine_core_output.session_reused_tokens is not None:
+                req_state.num_session_reused_tokens = (
+                    engine_core_output.session_reused_tokens
+                )
             new_token_ids = engine_core_output.new_token_ids
             pooling_output = engine_core_output.pooling_output
             finish_reason = engine_core_output.finish_reason

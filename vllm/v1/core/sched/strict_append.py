@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Validation and suffix construction for strictly appending sessions.
-
-This is not an exposed session API: retaining hybrid speculative state across
-worker row removal and enforcing session lifetime are separate requirements.
-"""
+"""Validation and suffix construction for strictly appending sessions."""
 
 from dataclasses import replace
 

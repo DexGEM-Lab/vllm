@@ -186,6 +186,7 @@ class RequestOutput:
         num_cache_creation_tokens: int | None = None,
         *,
         prompt_token_id_logprobs: np.ndarray | None = None,
+        num_session_reused_tokens: int | None = None,
         kv_transfer_params: dict[str, Any] | None = None,
         ec_transfer_params: dict[str, Any] | None = None,
         # Forward compatibility, code that uses args added in new release can
@@ -209,6 +210,7 @@ class RequestOutput:
         self.encoder_prompt_token_ids = encoder_prompt_token_ids
         self.num_cached_tokens = num_cached_tokens
         self.num_cache_creation_tokens = num_cache_creation_tokens
+        self.num_session_reused_tokens = num_session_reused_tokens
         self.kv_transfer_params = kv_transfer_params
         self.ec_transfer_params = ec_transfer_params
 
@@ -218,6 +220,7 @@ class RequestOutput:
         self.kv_transfer_params = next_output.kv_transfer_params
         self.ec_transfer_params = next_output.ec_transfer_params
         self.metrics = next_output.metrics
+        self.num_session_reused_tokens = next_output.num_session_reused_tokens
 
         for next_completion in next_output.outputs:
             for i, completion in enumerate(self.outputs):

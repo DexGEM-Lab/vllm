@@ -261,6 +261,9 @@ class Request:
         # Set only by the persistent-session admission path. Legacy streaming
         # keeps its worker row and admission semantics.
         self.persistent_session = persistent_session
+        # Count held session tokens at the start of the current turn; cleared
+        # if the scheduler preempts and recomputes the request.
+        self.session_reused_tokens = 0
         # None entry in the queue means finished.
         self.streaming_queue: deque[StreamingUpdate | None] | None = None
 

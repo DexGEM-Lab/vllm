@@ -27,8 +27,9 @@ class FakeEngine:
             choice = SimpleNamespace(
                 index=0, token_ids=[42], text="a", finish_reason="length"
             )
+            reused = max(0, len(prefix) - 1)
             prefix = prompt + [42]
-            yield SimpleNamespace(outputs=[choice])
+            yield SimpleNamespace(outputs=[choice], num_session_reused_tokens=reused)
 
 
 def _app(enabled=True):
