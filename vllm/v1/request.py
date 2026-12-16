@@ -46,6 +46,9 @@ class StreamingUpdate:
     max_tokens: int
     arrival_time: float
     sampling_params: SamplingParams | None
+    # Opt-in strict appends retain the final accepted token even when it has
+    # not yet been materialized into KV/recurrent state.
+    preserve_final_output_token: bool = False
 
     @classmethod
     def from_request(cls, request: "Request") -> "StreamingUpdate | None":

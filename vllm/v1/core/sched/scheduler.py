@@ -2152,10 +2152,12 @@ class Scheduler(SchedulerInterface):
     ) -> bool:
         """Updates the waiting session with the next streaming update.
 
-        Discards the last sampled output token from the prior input chunk.
+        Legacy streaming discards the last sampled output token. Strict append
+        retains it so an unmaterialized accepted token is processed first.
         Returns False if the update was dropped for exceeding max_model_len.
         """
-        new_num_tokens = session.num_tokens - 1 + len(update.prompt_token_ids or ())
+        keep_end = session.num_tokens - (not update.preserve_final_output_token)
+        new_num_tokens = keep_end + len(update.prompt_token_ids or ())
         if new_num_tokens + self.num_sampled_tokens_per_step > self.max_model_len:
             logger.warning(
                 "Dropping streaming update for request %s: session would "
@@ -2166,8 +2168,8 @@ class Scheduler(SchedulerInterface):
             self.dropped_streaming_updates.append(session)
             return False
 
-        # Keep all output tokens but the final sampled one.
-        keep_end = session.num_tokens - 1
+        # Keep the materialized frontier intact; strict append also retains
+        # the accepted tail that has not yet been fed through the model.
         assert keep_end >= session.num_computed_tokens
         del session._all_token_ids[keep_end:]
         del session.block_hashes[keep_end // self.hash_block_size :]
