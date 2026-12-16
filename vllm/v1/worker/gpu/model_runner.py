@@ -1333,10 +1333,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self._dummy_run(**batch, skip_eplb=True)
         self.adaptive_verification.set_initial_cost_curves(timings)
 
-    def _remove_request(self, req_id: str) -> bool:
-        # Call model_state.remove_request *before* req_states.remove_request
-        # so the model_state can still look up the slot index.
-        self.model_state.remove_request(req_id)
+    def _remove_request(self, req_id: str, *, park: bool = False) -> bool:
+        # Preserve the accepted hybrid selector before releasing its row. The
+        # scheduler still owns its pages; another request may now use the row.
+        req_index = self.req_states.req_id_to_index.get(req_id)
+        if park and req_index is not None:
+            self.model_state.park_request(req_id, req_index)
+        elif not park:
+            self.model_state.remove_request(req_id)
         self.draft_tokens_handler.discard(req_id)
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
@@ -1374,7 +1378,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.speculator is not None and parked_req_ids:
             self.speculator.on_requests_finished(parked_req_ids)
         for req_id in sorted(parked_req_ids):
-            self._remove_request(req_id)
+            self._remove_request(req_id, park=True)
 
     def free_states(self, scheduler_output: SchedulerOutput) -> None:
         if self.encoder_cache is not None:
@@ -1396,7 +1400,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Streaming input update: request already exists from a prior
             # chunk. Remove old state so it can be cleanly re-added below
             # with the updated prompt_token_ids and mm_features.
-            self._remove_request(req_id)
+            if req_id in self.req_states.req_id_to_index:
+                self._remove_request(req_id, park=True)
 
             prompt_len = new_req_data.prompt_len
             sampling_params = new_req_data.sampling_params

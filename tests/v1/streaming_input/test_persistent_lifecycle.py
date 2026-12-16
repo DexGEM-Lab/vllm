@@ -69,7 +69,7 @@ def test_park_releases_row_not_blocks_and_admits_other_request():
     worker.pooling_runner = None
     worker.speculator = None
     GPUModelRunner.finish_requests(worker, out)
-    worker._remove_request.assert_called_once_with("session")
+    worker._remove_request.assert_called_once_with("session", park=True)
 
 
 def test_expiration_hard_closes_and_frees_blocks():

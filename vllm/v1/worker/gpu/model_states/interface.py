@@ -134,6 +134,10 @@ class ModelState(ABC):
     def remove_request(self, req_id: str) -> None:
         return None
 
+    def park_request(self, req_id: str, req_index: int) -> None:
+        """Release row-local state while retaining accepted sequence metadata."""
+        self.remove_request(req_id)
+
     def apply_staged_writes(self) -> None:
         return None
 

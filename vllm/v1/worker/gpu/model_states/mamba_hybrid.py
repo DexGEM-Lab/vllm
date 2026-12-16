@@ -95,6 +95,7 @@ class MambaHybridModelState(DefaultModelState):
         self.num_accepted_tokens_gpu = torch.ones(
             self.max_num_reqs, dtype=torch.int32, device=self.device
         )
+        self._parked_states: dict[str, tuple[torch.Tensor, torch.Tensor | None]] = {}
         self._replayssm_query_start_loc: torch.Tensor | None = None
         # Pre-copy prefix-cache state (V2). The migration of each request's
         # mamba state across block boundaries runs as a fused GPU kernel reusing
@@ -143,6 +144,29 @@ class MambaHybridModelState(DefaultModelState):
             self._mamba_state_idx_gpu[req_index].fill_(
                 (new_req_data.num_computed_tokens - 1) // mamba_block_size
             )
+
+        parked = self._parked_states.pop(new_req_data.req_id, None)
+        if parked is not None and new_req_data.num_computed_tokens > 0:
+            accepted, state_idx = parked
+            self.num_accepted_tokens_gpu[req_index].copy_(accepted)
+            if state_idx is not None:
+                self._mamba_state_idx_gpu[req_index].copy_(state_idx)
+
+    def park_request(self, req_id: str, req_index: int) -> None:
+        # Pages already retain every speculative state. Only the row-local
+        # selector and live block column would otherwise be reset on resume.
+        # Keep these on device: parking never synchronizes the CUDA stream.
+        self._parked_states[req_id] = (
+            self.num_accepted_tokens_gpu[req_index].clone(),
+            self._mamba_state_idx_gpu[req_index].clone()
+            if self.prefix_caching
+            else None,
+        )
+        super().remove_request(req_id)
+
+    def remove_request(self, req_id: str) -> None:
+        self._parked_states.pop(req_id, None)
+        super().remove_request(req_id)
 
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
