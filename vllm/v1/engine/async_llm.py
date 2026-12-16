@@ -720,6 +720,7 @@ class AsyncLLM(EngineClient):
                     )
                     req.external_req_id = request_id
                     req.persistent_session = persistent_session
+                    req.session_append = persistent_session and any_added
                     if req.prompt_embeds is not None:
                         raise VLLMValidationError(
                             "prompt_embeds not supported for streaming inputs"

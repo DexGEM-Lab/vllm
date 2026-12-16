@@ -88,6 +88,7 @@ class Request:
         kv_hints: KvHintsEnvelope | None = None,
         block_hashes: list["BlockHash"] | None = None,
         persistent_session: bool = False,
+        session_append: bool = False,
     ) -> None:
         self.request_id = request_id
         self.client_index = client_index
@@ -261,6 +262,7 @@ class Request:
         # Set only by the persistent-session admission path. Legacy streaming
         # keeps its worker row and admission semantics.
         self.persistent_session = persistent_session
+        self.session_append = session_append
         # Count held session tokens at the start of the current turn; cleared
         # if the scheduler preempts and recomputes the request.
         self.session_reused_tokens = 0
@@ -301,6 +303,7 @@ class Request:
             abort_immediately=request.abort_immediately,
             block_hashes=block_hashes,
             persistent_session=request.persistent_session,
+            session_append=request.session_append,
         )
 
     def append_output_token_ids(

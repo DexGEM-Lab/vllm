@@ -64,6 +64,15 @@ def test_changed_or_nonappending_tokens_are_rejected_without_mutation():
     assert session.num_computed_tokens == 3
 
 
+def test_changed_session_identity_is_rejected():
+    session = DummyRequest("session", prompt_token_ids=[1, 2, 3])
+    session.session_id = "original"
+    continuation = DummyRequest("session", prompt_token_ids=[1, 2, 3, 4])
+    continuation.session_id = "other"
+    with pytest.raises(ValueError, match="identity changed"):
+        make_strict_append_update(session, continuation)
+
+
 def test_multimodal_prefix_identity_and_suffix_offsets():
     mask = torch.tensor([True, False])
     old = _image("image-a", 1, mask)

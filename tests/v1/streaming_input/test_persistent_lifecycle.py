@@ -84,6 +84,11 @@ def test_expiration_hard_closes_and_frees_blocks():
     assert not scheduler.kv_cache_manager.get_blocks("session").get_block_ids()[0]
     assert scheduler.session_expiry_delay() is None
     assert scheduler._session_evicted[0].status == RequestStatus.FINISHED_ERROR
+    stale = DummyRequest("session", prompt_token_ids=[1, 2, 3, STOP_TOKEN, 4])
+    stale.persistent_session = True
+    stale.session_append = True
+    with pytest.raises(ValueError, match="expired or not found"):
+        scheduler.add_request(stale)
 
 
 def test_resume_before_worker_park_delivery():
@@ -106,14 +111,20 @@ def test_engine_append_requires_exact_full_prefix():
     session = DummyRequest("session", prompt_token_ids=[1, 2, 3])
     session.persistent_session = True
     blocks = _park(scheduler, session)
+    duplicate = DummyRequest("session", prompt_token_ids=[1, 2, 3, STOP_TOKEN, 4])
+    duplicate.persistent_session = True
+    with pytest.raises(ValueError, match="already exists"):
+        scheduler.add_request(duplicate)
     bad = DummyRequest("session", prompt_token_ids=[1, 2, 99, STOP_TOKEN, 4])
     bad.persistent_session = True
+    bad.session_append = True
     with pytest.raises(ValueError, match="strict extension"):
         scheduler.add_request(bad)
     assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
     assert scheduler.kv_cache_manager.get_blocks("session").get_block_ids() == blocks
     good = DummyRequest("session", prompt_token_ids=[1, 2, 3, STOP_TOKEN, 4])
     good.persistent_session = True
+    good.session_append = True
     scheduler.add_request(good)
     assert session.prefix_cache_hit_limit == 0
     out = scheduler.schedule()
@@ -133,6 +144,15 @@ def test_engine_append_requires_exact_full_prefix():
     scheduler.running.remove(session)
     scheduler._preempt_request(session, timestamp=0.0)
     assert session.session_reused_tokens == 0
+
+
+def test_persistent_request_id_cannot_adopt_legacy_request():
+    scheduler = create_scheduler()
+    scheduler.add_request(DummyRequest("shared", prompt_token_ids=[1, 2, 3]))
+    duplicate = DummyRequest("shared", prompt_token_ids=[1, 2, 3, 4])
+    duplicate.persistent_session = True
+    with pytest.raises(ValueError, match="non-session"):
+        scheduler.add_request(duplicate)
 
 
 def test_gate_off_rejects_persistent_request():

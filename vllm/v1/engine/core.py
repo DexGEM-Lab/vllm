@@ -2092,7 +2092,10 @@ class EngineCoreProc(EngineCore):
                 # A bad strict append is a request error, not an engine failure.
                 # The session is closed so a failed continuation cannot silently
                 # fall back to a fresh request under the same identity.
-                if not req.persistent_session:
+                existing = getattr(self.scheduler, "requests", {}).get(req.request_id)
+                if not req.persistent_session and not (
+                    existing is not None and existing.persistent_session
+                ):
                     raise
                 self.scheduler.finish_requests(
                     req.request_id, RequestStatus.FINISHED_ERROR

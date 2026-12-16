@@ -292,7 +292,6 @@ class Scheduler(SchedulerInterface):
         self._session_parked_deadlines: dict[str, float] = {}
         self._session_parked_req_ids: set[str] = set()
         self._session_evicted: list[Request] = []
-        self._expired_session_ids: dict[str, None] = {}
         self._session_idle_ttl = 300.0
         self._session_max_parked = 16
         # Sessions whose streaming update was dropped for exceeding max_model_len.
@@ -3537,19 +3536,25 @@ class Scheduler(SchedulerInterface):
 
     def add_request(self, request: Request) -> None:
         if request.persistent_session:
+            if not request.resumable:
+                raise ValueError("persistent sessions require resumable requests")
             if not self.scheduler_config.enable_session_state_reuse:
                 raise ValueError("session state reuse is disabled")
             if self.scheduler_config.async_scheduling:
                 raise ValueError("persistent sessions require synchronous scheduling")
-            if request.request_id in self._expired_session_ids:
-                raise ValueError("persistent session expired")
             # A persistent session owns its blocks rather than adopting APC.
             # This also makes APC cached-token accounting unambiguous on replay.
             request.prefix_cache_hit_limit = 0
         self._idle_step = None
         existing = self.requests.get(request.request_id)
+        if request.persistent_session and request.session_append and existing is None:
+            raise ValueError("persistent session expired or not found")
         if existing is not None:
+            if request.persistent_session and not existing.persistent_session:
+                raise ValueError("request id belongs to a non-session request")
             if existing.persistent_session and request.resumable:
+                if not request.session_append:
+                    raise ValueError("session already exists")
                 if not request.persistent_session:
                     raise ValueError("persistent continuation missing session marker")
                 if existing.status != RequestStatus.WAITING_FOR_STREAMING_REQ:
@@ -3826,12 +3831,9 @@ class Scheduler(SchedulerInterface):
         return max(0.0, min(self._session_parked_deadlines.values()) - time.monotonic())
 
     def _evict_parked_sessions(self, request_ids: list[str]) -> None:
-        evicted = self.finish_requests(request_ids, RequestStatus.FINISHED_ERROR)
-        self._session_evicted.extend(evicted)
-        for request in evicted:
-            self._expired_session_ids[request.request_id] = None
-        while len(self._expired_session_ids) > 4096:
-            self._expired_session_ids.pop(next(iter(self._expired_session_ids)))
+        self._session_evicted.extend(
+            self.finish_requests(request_ids, RequestStatus.FINISHED_ERROR)
+        )
 
     def expire_parked_sessions(self) -> None:
         now = time.monotonic()

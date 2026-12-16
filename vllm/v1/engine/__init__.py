@@ -275,6 +275,8 @@ class EngineCoreRequest(
 
     # Internal opt-in; the engine still requires the global feature gate.
     persistent_session: bool = False
+    # An append must not silently create a new request if its session expired.
+    session_append: bool = False
 
     @property
     def params(self) -> SamplingParams | PoolingParams:

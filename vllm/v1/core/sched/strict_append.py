@@ -37,6 +37,8 @@ def make_strict_append_update(
     """
     if session.request_id != continuation.request_id:
         raise ValueError("request id does not match session")
+    if session.session_id != continuation.session_id:
+        raise ValueError("session identity changed")
     if (
         session.prompt_embeds is not None
         or continuation.prompt_embeds is not None
