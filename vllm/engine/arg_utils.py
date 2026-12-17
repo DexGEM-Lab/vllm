@@ -607,6 +607,7 @@ class EngineArgs:
     )
     pp_microbatch_min_tokens: int = SchedulerConfig.pp_microbatch_min_tokens
     max_num_seqs: int | None = None
+    session_decode_burst: int = SchedulerConfig.session_decode_burst
     enable_session_state_reuse: bool = SchedulerConfig.enable_session_state_reuse
     max_num_active_seqs: int | None = SchedulerConfig.max_num_active_seqs
     max_num_inflight_kv_loads: int | None = SchedulerConfig.max_num_inflight_kv_loads
@@ -1810,6 +1811,9 @@ class EngineArgs:
             },
         )
         scheduler_group.add_argument(
+            "--session-decode-burst", **scheduler_kwargs["session_decode_burst"]
+        )
+        scheduler_group.add_argument(
             "--enable-session-state-reuse",
             **scheduler_kwargs["enable_session_state_reuse"],
         )
@@ -2803,6 +2807,7 @@ class EngineArgs:
         self._validate_session_state_reuse(model_config, speculative_config)
         scheduler_config = SchedulerConfig(
             runner_type=model_config.runner_type,
+            session_decode_burst=self.session_decode_burst,
             enable_session_state_reuse=self.enable_session_state_reuse,
             max_num_batched_tokens=self.max_num_batched_tokens,
             max_num_scheduled_tokens=self.max_num_scheduled_tokens,

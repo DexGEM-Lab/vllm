@@ -463,6 +463,7 @@ class Scheduler(SchedulerInterface):
         self._pending_encoder_input_ids: dict[str, set[int]] = {}
         # Scheduler iteration counter. Drives the PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
+        self._session_decode_run = 0
         self.current_step = 0
         # DP prefill balancing: Flag to track whether the last cadence-aligned
         # prefill batch fully drained the waiting queue. Prefill throttling
@@ -1230,7 +1231,26 @@ class Scheduler(SchedulerInterface):
 
         # Next, schedule the WAITING requests.
         stopped_on_kv = bool(preempted_reqs)
-        if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+        # Short, verify-only persistent batches can replay a FULL graph. A new
+        # prefill turns the whole step into mixed-mode attention. Bound the
+        # delay even when the same cohort generates indefinitely.
+        hold_session_admission = (
+            self._session_decode_run < self.scheduler_config.session_decode_burst
+            and self.connector is None
+            and self.ec_connector is None
+            and self.policy == SchedulingPolicy.FCFS
+            and len(scheduled_spec_decode_tokens) == len(scheduled_running_reqs) > 0
+            and all(r.persistent_session for r in scheduled_running_reqs)
+            and not prefill_scheduled
+        )
+        self._session_decode_run = (
+            self._session_decode_run + 1 if hold_session_admission else 0
+        )
+        if (
+            not preempted_reqs
+            and self._pause_state != PauseState.PAUSED_ALL
+            and not hold_session_admission
+        ):
             if self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
 

@@ -92,6 +92,7 @@ from vllm.utils.torch_utils import (
     async_tensor_h2d,
     current_stream,
 )
+from vllm.v1 import batch_decode_probe
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
@@ -102,7 +103,6 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 from vllm.v1.sample.ops.topk_topp_sampler import maybe_reserve_topk_topp_workspace
-from vllm.v1 import batch_decode_probe
 from vllm.v1.session_profile import mark, profile
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler

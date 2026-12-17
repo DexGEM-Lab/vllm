@@ -69,6 +69,10 @@ class SchedulerConfig:
     enable_session_state_reuse: bool = False
     """Enable experimental strictly-appending persistent sessions."""
 
+    session_decode_burst: int = Field(default=0, ge=0, le=8)
+    """Maximum consecutive persistent verification steps that can defer a
+    waiting prefill. Zero preserves normal continuous batching."""
+
     max_num_active_seqs: int | None = Field(default=None, ge=1)
     """Maximum number of requests the scheduler admits into RUNNING.
 
