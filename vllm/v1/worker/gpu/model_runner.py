@@ -102,7 +102,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 from vllm.v1.sample.ops.topk_topp_sampler import maybe_reserve_topk_topp_workspace
-from vllm.v1.session_profile import profile
+from vllm.v1.session_profile import mark, profile
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.watermarking.spec_decode import (
@@ -2333,6 +2333,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.has_prefill,
         )
 
+        if not dummy_run:
+            mark(
+                "dispatch", mode=batch_desc.cg_mode.name, tokens=input_batch.num_tokens
+            )
         self.step_timing.record_batch(
             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
         )
