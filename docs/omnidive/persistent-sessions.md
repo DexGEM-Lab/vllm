@@ -282,3 +282,22 @@ keeps full history. Both counts are in manager pages. The union is contiguous
 until the tail passes the head. Afterwards the visible columns are `[0,H)` and
 `[qsa_start_tokens/page_size, frontier]`. The receipt reports `qsa_head_pages`
 as the configured H; `qsa_start_tokens` is zero until the first gap opens.
+
+### Repeatable NVIDIA QSA index selection
+
+For repeatability tests use `--kernel-config '{"sparse_indexer_topk_backend":"qsa_stable"}'`.
+The default is unchanged. QSA computes scores for compressed four-token groups.
+On SM120 the default selector emits visible groups in logical order until
+more than 512 are visible; after that its atomic slot allocation permits
+multiple orderings of the same winners. Sparse attention reduces in traversal
+order. Changing that order can change BF16 results despite identical input
+scores, token IDs, and restored recurrent state.
+
+The opt-in kernel breaks score ties by lower logical column and traverses the
+winners in chronological order. It uses bounded per-row scratch and leaves
+the attention, cache dtype, MTP and rollback paths unchanged. Repeatability
+here means the same model, input, device, execution partition and batch; this
+does not make differently partitioned prefills bitwise equivalent or promise
+cross-device determinism. The selector can be slower at long contexts. Run
+`VLLM_TEST_QWEN4_MODEL=/path/to/checkpoint pytest tests/v1/streaming_input/test_qwen4_qsa_repeat.py`
+on a sufficiently large CUDA GPU for the n=2500 full-logit rollback regression.
