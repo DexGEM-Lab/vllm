@@ -251,3 +251,11 @@ greedy IDs and baseline-calibrated within-method variation gate the isolated
 canary. See report52 Round2 for calibration bounds and per-layer determinism
 follow-ups. Its live crossingp95 fell155→94 ms, but epoch opens and total-median
 regression still prevent public cut-over under the fresh stock comparison.
+
+### Terminal frontier delivery
+The scheduler attaches the committed receipt to the terminal EngineCoreOutput;
+OutputProcessor forwards it to the native HTTP session. No utility RPC is needed
+on the ordinary completion path. Async worker retirement remains stream-ordered;
+receipt delivery changes neither accepted token selection nor checkpoint ownership.
+For same-build timing controls, `token_native_receipt: "rpc"` on session open
+retains the former RPC delivery path; default is `"inline"`.

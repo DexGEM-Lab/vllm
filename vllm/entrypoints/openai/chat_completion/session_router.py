@@ -32,6 +32,7 @@ class _Turn:
         self.item = item
         self.prompt_len = prompt_len
         self.output_tokens = 0
+        self.diagnostics: dict[str, Any] = {}
         self.outputs: asyncio.Queue[RequestOutput | Exception | None] = asyncio.Queue()
         self.submitted = asyncio.Event()
         self.done = asyncio.Event()
@@ -47,6 +48,7 @@ class _Session:
         registry: dict[str, "_Session"],
         native: bool = False,
         cache_salt: str | None = None,
+        receipt_mode: str = "inline",
     ) -> None:
         self.engine = engine
         self.session_id = session_id
@@ -59,6 +61,7 @@ class _Session:
         self.accepted_tokens = 0
         self.native = native
         self.cache_salt = cache_salt
+        self.receipt_mode = receipt_mode
         self.frontier: dict | None = None
         self.task = asyncio.create_task(self._run(sampling_params))
 
@@ -86,12 +89,27 @@ class _Session:
                 for choice in output.outputs:
                     turn.output_tokens += len(choice.token_ids)
                     if choice.finish_reason is not None:
+                        stats = getattr(output, "metrics", None)
+                        if stats is not None and stats.first_token_ts > 0:
+                            self.turn.diagnostics["server_decode_ms"] = 1000 * (
+                                stats.last_token_ts - stats.first_token_ts
+                            )
+                        self.turn.diagnostics["receipt_rpc_ms"] = 0.0
                         if choice.finish_reason != "rollback":
                             self.accepted_tokens = turn.prompt_len + turn.output_tokens
                             if self.native:
-                                self.frontier = await self.engine.get_session_frontier(
-                                    self.request_id
-                                )
+                                if self.receipt_mode == "rpc":
+                                    rpc_start = time.perf_counter()
+                                    self.frontier = (
+                                        await self.engine.get_session_frontier(
+                                            self.request_id
+                                        )
+                                    )
+                                    turn.diagnostics["receipt_rpc_ms"] = 1000 * (
+                                        time.perf_counter() - rpc_start
+                                    )
+                                else:
+                                    self.frontier = output.session_frontier
                                 if (
                                     self.frontier is None
                                     or self.frontier["tokens"] != self.accepted_tokens
@@ -142,6 +160,9 @@ async def append(raw_request: Request) -> StreamingResponse:
         append_requested = body.pop("append", False)
         preempt_requested = body.pop("preempt", False)
         native_requested = body.pop("token_native", False)
+        receipt_mode = body.pop("token_native_receipt", "inline")
+        if receipt_mode not in ("inline", "rpc"):
+            raise ValueError("token_native_receipt must be inline or rpc")
         delta_ids = body.pop("delta_token_ids", None)
         frontier = body.pop("frontier", None)
         if not isinstance(session_id, str) or not session_id or len(session_id) > 256:
@@ -330,6 +351,7 @@ async def append(raw_request: Request) -> StreamingResponse:
             registry,
             native=native_requested,
             cache_salt=engine_input.get("cache_salt"),
+            receipt_mode=receipt_mode,
         )
         registry[session_id] = session
     if native_requested and not session.native:
@@ -393,6 +415,7 @@ async def append(raw_request: Request) -> StreamingResponse:
                             {
                                 "choices": [],
                                 "usage": {
+                                    **turn.diagnostics,
                                     "prompt_tokens": new_prompt_tokens,
                                     "completion_tokens": output_tokens,
                                     "total_tokens": new_prompt_tokens + output_tokens,

@@ -368,6 +368,8 @@ class EngineCoreOutput(
     aux_objects: list[tuple[str, int, int]] | None = None
     # Actual live-session frontier reused for this turn, not APC hits.
     session_reused_tokens: int | None = None
+    # Completed accepted boundary; delivered with terminal output, not a later RPC.
+    session_frontier: dict[str, Any] | None = None
 
     @property
     def finished(self) -> bool:

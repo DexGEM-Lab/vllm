@@ -114,10 +114,15 @@ def test_http_native_skips_rerender_rejects_replay_and_exposes_ids():
                         )
                     ],
                     num_session_reused_tokens=len(prefix) - 2,
+                    session_frontier={
+                        "id": digest(),
+                        "tokens": len(prefix),
+                        "mm_counts": {},
+                    },
                 )
 
         async def get_frontier(request_id):
-            return {"id": digest(), "tokens": len(prefix)}
+            raise AssertionError("inline receipt must not call the utility RPC")
 
         async def check_model(request):
             return None

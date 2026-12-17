@@ -3057,6 +3057,18 @@ class Scheduler(SchedulerInterface):
                             if request.persistent_session
                             else None
                         ),
+                        session_frontier=(
+                            {
+                                "id": request.session_frontier,
+                                "tokens": request.session_frontier_len,
+                                "mm_counts": dict(request.session_mm_counts),
+                            }
+                            if stopped
+                            and request.persistent_session
+                            and request.status
+                            == RequestStatus.WAITING_FOR_STREAMING_REQ
+                            else None
+                        ),
                     )
                 )
             else:

@@ -234,6 +234,7 @@ class RequestState:
         self.num_cached_tokens = 0
         self.num_cache_creation_tokens = 0
         self.num_session_reused_tokens: int | None = None
+        self.session_frontier: dict | None = None
         self.remote_prefill_cached_tokens = remote_prefill_cached_tokens
         # Per-sequence spec-decode accumulator; arrives once (on finish) via
         # EngineCoreOutput, then attached to this sequence's CompletionOutput.
@@ -282,6 +283,7 @@ class RequestState:
             )
             self.sent_tokens_offset = 0
             self.num_session_reused_tokens = None
+            self.session_frontier = None
             self.spec_decode_metrics = None
         else:
             # Legacy streaming input is incremental.
@@ -529,6 +531,7 @@ class RequestState:
             num_cached_tokens=num_cached_tokens,
             num_cache_creation_tokens=num_cache_creation_tokens,
             num_session_reused_tokens=self.num_session_reused_tokens,
+            session_frontier=self.session_frontier,
             metrics=copy.copy(self.stats),
         )
 
@@ -846,6 +849,8 @@ class OutputProcessor:
                 req_state.num_session_reused_tokens = (
                     engine_core_output.session_reused_tokens
                 )
+            if engine_core_output.session_frontier is not None:
+                req_state.session_frontier = engine_core_output.session_frontier
             new_token_ids = engine_core_output.new_token_ids
             pooling_output = engine_core_output.pooling_output
             finish_reason = engine_core_output.finish_reason
