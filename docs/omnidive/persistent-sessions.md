@@ -140,3 +140,41 @@ must be paid before another action can execute. Gate on material changes in the
 application; exact image-hash equality only detects exact duplicates, not
 semantic immateriality. Event-to-action-completion timing must include the
 rollback ACK, not restart its clock at replacement admission.
+
+## Cover the resume delta with prefill CUDA graphs
+
+The tested SM120 configuration defaults to a prefill graph grid ending at 128
+tokens. A 220-visual-token frame produces about 242 newly scheduled tokens, so
+its prefill misses that grid and dispatches `NONE`, even though its decode steps
+use `FULL`. For this small-frame workload, add:
+
+```sh
+--compilation-config '{"prefill_cudagraph_capture_token_sizes":[256,512]}'
+```
+
+This captures resume deltas at 256 and initial prompts at 512. On the Round 1
+30-append loop (three independent 11-turn sessions, 12 output tokens), dispatch
+changed to `PIECEWISE`, merge/delta-prefill fell 61.9→40.5 ms p50, TTFT 99.1→66.0
+ms and total 132.1→109.3 ms. An independent first graph run measured 68.4/112.7 ms
+TTFT/total. ViT was only 8.5–9.0 ms: a separate perception stream cannot remove
+more than that term. No new vision cache is needed for exact repeats: the existing
+hash-keyed encoder LRU already skips their ViT. Any nonzero hash-changing edit,
+even one pixel, still runs the dense encoder at the full grid cost.
+
+The grid does not remove hybrid block-alignment boundaries: one 242-token append
+split 106+136 at the 2176 frontier and must be timed as two prefills. Full 720p
+frames exceed this recommended grid and were not benchmarked in Round 1. Wider
+graphs consume startup time and memory; choose sizes from the observed token
+delta, not camera dimensions alone.
+
+For the debug waterfall, `sample_mtp` is a **worker cost**, not an additive TTFT
+stage. Async output copy starts before the draft proposal and can deliver the
+first token while the proposal tail is still running. Sum every prefill chunk,
+then measure the critical sampling/output-ready wall interval; otherwise the
+overlapping draft tail produces an impossible negative handoff residual.
+
+State reuse does not make the HTTP adapter history-free. It still sends,
+decodes/hashes, and natively renders the full history on every request. Across
+the measured 2→11-image histories, frontend time grew 10.8→18.8 ms after the graph
+change. A token-native delta adapter would address both that remaining history
+term and the native-text round-trip limitation above.
