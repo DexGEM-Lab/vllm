@@ -39,6 +39,11 @@ def _drain():
             _write(row)
 
 
+def enqueue_events(row, start, end):
+    with _lock:
+        _pending.append((row, start, end))
+
+
 def profile(stage, *, cuda=False):
     def decorate(fn):
         if not _PREFIX:
@@ -49,6 +54,8 @@ def profile(stage, *, cuda=False):
             row = {"stage": stage, "start": time.monotonic()}
             for arg in args:
                 if hasattr(arg, "num_scheduled_tokens"):
+                    row["step"] = arg.profile_step
+                    row["request_tokens"] = dict(arg.num_scheduled_tokens)
                     row["requests"] = list(arg.num_scheduled_tokens)
                     row["tokens"] = arg.total_num_scheduled_tokens
                     break

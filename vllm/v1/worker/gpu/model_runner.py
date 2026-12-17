@@ -102,6 +102,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 from vllm.v1.sample.ops.topk_topp_sampler import maybe_reserve_topk_topp_workspace
+from vllm.v1 import batch_decode_probe
 from vllm.v1.session_profile import mark, profile
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
@@ -2008,6 +2009,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
+        probing = bool(
+            batch_decode_probe.DIRECTORY
+            and not dummy_run
+            and scheduler_output.total_num_scheduled_tokens
+        )
+        if probing:
+            batch_decode_probe.start(scheduler_output.profile_step)
         # Drain transfers that still read pages this step may reuse.
         self.kv_connector.handle_preemptions(scheduler_output)
         if not dummy_run:
@@ -2337,6 +2345,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if not dummy_run:
             mark(
                 "dispatch",
+                step=scheduler_output.profile_step,
+                n=input_batch.num_reqs,
+                full_replay=batch_desc.cg_mode == CUDAGraphMode.FULL,
+                requests=input_batch.req_ids,
+                prefill=input_batch.is_prefilling_np.tolist(),
+                skips_drafts=scheduler_output.skip_drafts,
                 mode=batch_desc.cg_mode.name,
                 tokens=input_batch.num_tokens,
                 padded_tokens=input_batch.num_tokens_after_padding,
@@ -2346,6 +2360,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.step_timing.forward_start()
 
+        sampling_forward = probing and batch_decode_probe.profile_forward(
+            input_batch, scheduler_output.profile_step, batch_desc.cg_mode.name
+        )
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Use explicit cudagraph replay for FULL mode.
@@ -2396,6 +2413,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     # Eager (NONE): call the raw model directly.
                     model_output = self.model(**model_inputs)
 
+        if sampling_forward:
+            batch_decode_probe.finish_forward()
         self.kv_connector.finish_forward()
 
         if self.is_last_pp_rank:
@@ -2680,6 +2699,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # The output copy was enqueued before the drafter's KV writes.
             async_output.wait_for_stream(self.main_stream)
 
+        if batch_decode_probe.DIRECTORY:
+            batch_decode_probe.end()
         return self.kv_connector.add_kv_checksums(async_output)
 
     def _get_num_drafted_and_verified(

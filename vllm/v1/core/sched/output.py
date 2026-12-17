@@ -376,6 +376,7 @@ class SchedulerOutput:
     # when the step schedules no tokens but frees encoder cache entries.
     encoder_cache_events: "list[ECCacheEvent] | None" = None
     encoder_cache_epoch: int = 0
+    profile_step: int = 0
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

@@ -393,6 +393,9 @@ async def append(raw_request: Request) -> StreamingResponse:
         StreamingInput(prompt=engine_input, sampling_params=sampling_params),
         prompt_len,
     )
+    turn.diagnostics["visual_tokens"] = sum(
+        p.length for p in engine_input.get("mm_placeholders", {}).get("image", [])
+    )
     session.turn = turn
     session.inputs.put_nowait(turn)
     mark(

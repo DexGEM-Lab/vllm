@@ -2019,6 +2019,7 @@ class Scheduler(SchedulerInterface):
             ]
 
         scheduler_output = SchedulerOutput(
+            profile_step=self.current_step,
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=cached_reqs_data,
             num_scheduled_tokens=num_scheduled_tokens,
@@ -2854,6 +2855,16 @@ class Scheduler(SchedulerInterface):
             scheduled_spec_token_ids = (
                 scheduler_output.scheduled_spec_decode_tokens.get(req_id)
             )
+            if not output_is_stale and not scheduled_spec_token_ids:
+                mark(
+                    "mtp_nondraft",
+                    step=scheduler_output.profile_step,
+                    request=req_id,
+                    emitted=len(generated_token_ids),
+                    drafted=0,
+                    verified=0,
+                    accepted=0,
+                )
             if (not output_is_stale and request.num_output_placeholder_steps > 0) and (
                 generated_token_ids or scheduled_spec_token_ids
             ):
@@ -2875,6 +2886,7 @@ class Scheduler(SchedulerInterface):
                 if not output_is_stale:
                     mark(
                         "mtp_acceptance",
+                        step=scheduler_output.profile_step,
                         request=req_id,
                         persistent=request.persistent_session,
                         drafted=num_draft_tokens,
