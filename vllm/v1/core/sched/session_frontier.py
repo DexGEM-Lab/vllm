@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 FRONTIER_ARG = "skydive_session_frontier"
 RETENTION_ARG = "skydive_session_retention_pages"
 HEAD_ARG = "skydive_session_retention_head_pages"
-DEFAULT_RETENTION_HEAD_PAGES = 0
+DEFAULT_RETENTION_HEAD_PAGES = 1
 
 
 def validate_head_pages(value: object) -> int:

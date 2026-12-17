@@ -87,6 +87,26 @@ def test_evict_rollback_and_expire(tokens, drop, head):
     assert pool.get_num_free_blocks() == free_before
 
 
+@pytest.mark.parametrize("retention_enabled", [False, True])
+def test_head_default_changes_only_opt_in_sessions(retention_enabled):
+    scheduler = create_scheduler()
+    scheduler._session_rollback_supported = True
+    history = list(range(81))
+    req = _request(history)
+    if retention_enabled:
+        req.sampling_params.extra_args = {RETENTION_ARG: 2}
+    original = _park(scheduler, req)[0]
+    out = _stop(scheduler, _append(scheduler, history + [STOP_TOKEN, 99]))
+    receipt = out[req.client_index].outputs[-1].session_frontier
+    ids = scheduler.kv_cache_manager.get_block_ids("session")[0]
+    if retention_enabled:
+        assert ids == [original[0], 0, 0, *original[3:]]
+        assert receipt["qsa_head_pages"] == 1 and receipt["qsa_start_tokens"] == 48
+    else:
+        assert ids == original
+        assert "qsa_head_pages" not in receipt and "qsa_start_tokens" not in receipt
+
+
 def test_recycling_qsa_pages_cannot_overwrite_gdn_conv_or_raw_ring():
     # Real block allocator, with CPU byte backing in place of device pages.
     spec = AttentionSpec(
