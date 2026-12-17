@@ -692,6 +692,19 @@ class Scheduler(SchedulerInterface):
         if start >= prefill_end:
             return num_new_tokens
 
+        # Reusable APC states must end at canonical boundaries, but a retained
+        # rollback session owns private, unhashed pages. The worker's fused
+        # pre-copy migrates its accepted state directly to the query's final
+        # page before prefill. No intermediate boundary state is published.
+        # Keep opens/recomputation on the canonical path; only a genuinely
+        # retained resume can defer the state checkpoint to its query end.
+        if (
+            request.persistent_session
+            and request.session_rollback_enabled
+            and request.session_reused_tokens > 0
+        ):
+            return num_new_tokens
+
         block_size = self.cache_config.block_size
         ckpt_block_size = (
             self.hash_block_size if self.mamba_partial_cache_hit else self.block_size

@@ -221,3 +221,14 @@ never advance it. `preempt:true` works with a native suffix under the same
 completed-frontier rule, and a completion race still cannot rewind a committed
 turn. Frontend/core validation is delta-sized; existing worker-row restoration
 and hybrid alignment costs are not claimed to disappear.
+
+## Preemption admission rule
+
+Admit an interrupt only when the visual change is **material** and estimated
+remaining decode is **greater than about55 ms**. Estimate actual remaining work
+from recent accepted-token throughput and stop/EOS behavior, not the configured
+maximum output budget. The measured controller-age law is:69.8 ms remaining saves
+22.9 ms;34.7 ms remaining is break-even; interrupting an unchanged observation
+adds73.4 ms versus ignoring it. Both policies must suppress obsolete commands at
+execution. This is an application admission rule, not a claim that an image hash
+can classify materiality.
