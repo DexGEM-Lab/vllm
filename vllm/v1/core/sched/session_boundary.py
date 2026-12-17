@@ -115,6 +115,37 @@ class SessionBoundary:
             groups,
         )
 
+    def evict_before_append(
+        self, request: Request, cache: KVCacheManager, page_size: int
+    ) -> list[KVCacheBlock]:
+        """Detach both owners' references. The caller fences pool reuse.
+
+        Keep at least R historical tokens, including the page straddling
+        the cutoff. Ignore uncomputed accepted tokens and speculative slots.
+        """
+        pages = request.session_retention_pages
+        assert pages is not None
+        frontier = min(request.num_computed_tokens, self.num_computed_tokens)
+        stop = frontier // page_size - pages
+        start = request.session_qsa_start_page
+        if stop <= start:
+            return []
+        released = []
+        for manager, group in zip(cache.coordinator.single_type_managers, self.groups):
+            if type(manager) is not FullAttentionManager:
+                continue
+            assert manager.block_size == page_size
+            live = manager.req_to_blocks[request.request_id]
+            for i in range(start, stop):
+                block = live[i]
+                assert block is group.blocks[i] and block.session_pin
+                assert not block.is_null and block.block_hash is None
+                block.session_pin = False
+                live[i] = group.blocks[i] = manager.block_pool.null_block
+                released.extend((block, block))
+        request.session_qsa_start_page = stop
+        return released
+
     def release(self, cache: KVCacheManager) -> None:
         for manager, group in zip(cache.coordinator.single_type_managers, self.groups):
             for block in group.blocks:

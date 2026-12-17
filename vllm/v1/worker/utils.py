@@ -5,7 +5,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import product as iprod
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -28,6 +28,7 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -40,6 +41,9 @@ from vllm.v1.kv_cache_interface import (
     create_kv_cache_views,
     get_block_table_width,
 )
+
+if TYPE_CHECKING:
+    from vllm.models.qwen4_exp.common.session_window import QSAWindow
 
 logger = init_logger(__name__)
 
@@ -274,6 +278,7 @@ class AttentionGroup:
     # Persistent per ubatch: CUDA graphs capture the mapped block table.
     kernel_block_table: torch.Tensor | None = None
     kernel_block_offsets: torch.Tensor | None = None
+    session_windows: list["QSAWindow"] = field(default_factory=list)
     # When ubatching is enabled we will have a metadata builder for each ubatch
     # so that if they use internal persistent buffers for cudagraphs, and they
     # won't have to worry about conflicting with the other ubatches.
@@ -304,6 +309,27 @@ class AttentionGroup:
             kv_cache_spec_builder = self.kv_cache_spec.copy_with_new_block_size(
                 kernel_block_size
             )
+        if (
+            vllm_config.scheduler_config.enable_session_state_reuse
+            and kv_cache_group is not None
+            and self.backend.get_name()
+            in ("QWEN4_EXP_QSA_TRITON", "QWEN4_EXP_QSA_INDEXER")
+            and kv_cache_group.manager_cls is FullAttentionManager
+            and current_platform.is_cuda()
+        ):
+            from vllm.models.qwen4_exp.common.session_window import QSAWindow
+
+            self.session_windows = [
+                QSAWindow(
+                    vllm_config.scheduler_config.max_num_seqs,
+                    kv_cache_group.block_table_width(
+                        vllm_config, vllm_config.model_config.max_model_len
+                    ),
+                    kv_cache_group.block_size,
+                    device,
+                )
+                for _ in range(num_metadata_builders)
+            ]
         builder_cls = self.backend.get_builder_cls()
         builder_kwargs = {}
         if builder_cls.requires_block_table_width or self.kernel_block_size is not None:
@@ -361,18 +387,22 @@ class AttentionGroup:
     def _with_kernel_block_table(
         self, common_attn_metadata: CommonAttentionMetadata, ubatch_idx: int = 0
     ) -> CommonAttentionMetadata:
-        if self.kernel_block_size is None:
+        if self.kernel_block_size is None and not self.session_windows:
             return common_attn_metadata
-        return replace(
-            common_attn_metadata,
-            block_table_tensor=self.map_to_kernel_block_table(
-                common_attn_metadata.block_table_tensor, ubatch_idx
-            ),
+        table = self.map_to_kernel_block_table(
+            common_attn_metadata.block_table_tensor, ubatch_idx
         )
+        lengths = common_attn_metadata.seq_lens
+        if self.session_windows:
+            lengths = self.session_windows[ubatch_idx].update_lengths(lengths)
+        return replace(common_attn_metadata, block_table_tensor=table, seq_lens=lengths)
 
     def map_to_kernel_block_table(
         self, block_table: torch.Tensor, ubatch_idx: int = 0
     ) -> torch.Tensor:
+        if self.session_windows:
+            # Compact in manager pages, before mapping a null page to subpages.
+            block_table = self.session_windows[ubatch_idx].compact(block_table)
         if self.kernel_block_size is None:
             return block_table
         assert self.kernel_block_table is not None
@@ -456,6 +486,9 @@ class AttentionGroup:
         attn_metadata: Mapping[str, Any],
     ) -> None:
         metadata = attn_metadata[self.layer_names[0]]
+        if self.session_windows:
+            # MTP advances its absolute length inside the fused decode graph.
+            self.session_windows[0].update_lengths()
         self.get_metadata_builder().update_draft_decode_metadata(metadata)
 
 

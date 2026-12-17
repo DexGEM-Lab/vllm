@@ -21,7 +21,11 @@ from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.outputs import RequestOutput
 from vllm.renderers.chat_utils import parse_chat_messages_async
 from vllm.sampling_params import SamplingParams
-from vllm.v1.core.sched.session_frontier import FRONTIER_ARG
+from vllm.v1.core.sched.session_frontier import (
+    FRONTIER_ARG,
+    RETENTION_ARG,
+    validate_retention_pages,
+)
 from vllm.v1.session_profile import mark, profile
 
 router = APIRouter()
@@ -158,6 +162,11 @@ async def append(raw_request: Request) -> StreamingResponse:
             raise ValueError("request body must be an object")
         session_id = body.pop("session_id", None)
         append_requested = body.pop("append", False)
+        retention_pages = None
+        if "retention_pages" in body:
+            if append_requested:
+                raise ValueError("select retention_pages on session open")
+            retention_pages = validate_retention_pages(body.pop("retention_pages"))
         preempt_requested = body.pop("preempt", False)
         native_requested = body.pop("token_native", False)
         receipt_mode = body.pop("token_native_receipt", "inline")
@@ -322,6 +331,13 @@ async def append(raw_request: Request) -> StreamingResponse:
     sampling_params = request.to_sampling_params(
         max_tokens, handler.default_sampling_params
     )
+    if RETENTION_ARG in (sampling_params.extra_args or {}):
+        raise HTTPException(400, "retention marker is reserved; use retention_pages")
+    if retention_pages is not None:
+        sampling_params.extra_args = {
+            **(sampling_params.extra_args or {}),
+            RETENTION_ARG: retention_pages,
+        }
     if FRONTIER_ARG in (sampling_params.extra_args or {}):
         raise HTTPException(400, "frontier marker is reserved; use delta_token_ids")
     if delta_ids is not None:
@@ -423,6 +439,15 @@ async def append(raw_request: Request) -> StreamingResponse:
                                     "reused_session_tokens": reused_tokens,
                                     **(
                                         {
+                                            **(
+                                                {
+                                                    "qsa_start_tokens": receipt[
+                                                        "qsa_start_tokens"
+                                                    ]
+                                                }
+                                                if "qsa_start_tokens" in receipt
+                                                else {}
+                                            ),
                                             "session_frontier": receipt["id"],
                                             "accepted_frontier_tokens": receipt[
                                                 "tokens"
