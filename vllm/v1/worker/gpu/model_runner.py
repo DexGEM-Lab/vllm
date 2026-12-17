@@ -2335,7 +2335,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if not dummy_run:
             mark(
-                "dispatch", mode=batch_desc.cg_mode.name, tokens=input_batch.num_tokens
+                "dispatch",
+                mode=batch_desc.cg_mode.name,
+                tokens=input_batch.num_tokens,
+                padded_tokens=input_batch.num_tokens_after_padding,
             )
         self.step_timing.record_batch(
             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
