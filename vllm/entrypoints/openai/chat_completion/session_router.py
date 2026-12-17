@@ -270,7 +270,9 @@ async def append(raw_request: Request) -> StreamingResponse:
                     raise HTTPException(
                         400, "native message text belongs in delta_token_ids"
                     )
-            _, mm_data, mm_uuids = await parse_chat_messages_async(
+            _, mm_data, mm_uuids = await profile("media_parse")(
+                parse_chat_messages_async
+            )(
                 request.messages,
                 handler.model_config,
                 content_format="openai",
@@ -367,7 +369,20 @@ async def append(raw_request: Request) -> StreamingResponse:
     )
     session.turn = turn
     session.inputs.put_nowait(turn)
-    mark("http_submit", request=session.request_id, session=session_id)
+    mark(
+        "http_submit",
+        request=session.request_id,
+        session=session_id,
+        previous_tokens=previous_tokens,
+        prompt_tokens=prompt_len,
+        delta_tokens=prompt_len - previous_tokens,
+        visual_tokens=sum(
+            p.length
+            for ps in engine_input.get("mm_placeholders", {}).values()
+            for p in ps
+        ),
+        native=delta_ids is not None,
+    )
 
     async def generate() -> AsyncGenerator[str, None]:
         output_tokens = 0
