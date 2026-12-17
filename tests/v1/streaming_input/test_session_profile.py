@@ -96,3 +96,25 @@ def test_cuda_events_are_only_polled(monkeypatch, tmp_path):
         for line in next(tmp_path.glob("trace-*")).read_text().splitlines()
     ]
     assert rows[0]["cuda_ms"] == 2.5
+
+
+def test_worker_and_scheduler_can_drain_concurrently(monkeypatch, tmp_path):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    p = load(monkeypatch, tmp_path)
+
+    class Ready:
+        def query(self):
+            time.sleep(0.01)  # Driver calls may release the GIL.
+            return True
+
+        def elapsed_time(self, other):
+            return 1.0
+
+    p._pending.append(({"stage": "one"}, Ready(), Ready()))
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(lambda _: p._drain(), range(2)))
+    rows = next(tmp_path.glob("trace-*")).read_text().splitlines()
+    assert len(rows) == 1
+    assert not p._pending

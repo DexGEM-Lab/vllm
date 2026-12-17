@@ -13,24 +13,30 @@ import inspect
 import json
 import os
 import time
+from threading import RLock
 
 _PREFIX = os.environ.get("VLLM_SESSION_PROFILE")
 _pending = []
 _file = None
+_lock = RLock()
 
 
 def _write(row):
     global _file
-    if _file is None:
-        _file = open(f"{_PREFIX}-{os.getpid()}.jsonl", "a", buffering=1)  # noqa: SIM115
-    _file.write(json.dumps(row) + "\n")
+    with _lock:
+        if _file is None:
+            _file = open(f"{_PREFIX}-{os.getpid()}.jsonl", "a", buffering=1)  # noqa: SIM115
+        _file.write(json.dumps(row) + "\n")
 
 
 def _drain():
-    while _pending and _pending[0][2].query():
-        row, start, end = _pending.pop(0)
-        row["cuda_ms"] = start.elapsed_time(end)
-        _write(row)
+    # UniProcExecutor may execute the worker while the scheduler consumes an
+    # older output on another thread. Keep query+pop atomic across both.
+    with _lock:
+        while _pending and _pending[0][2].query():
+            row, start, end = _pending.pop(0)
+            row["cuda_ms"] = start.elapsed_time(end)
+            _write(row)
 
 
 def profile(stage, *, cuda=False):
@@ -62,7 +68,8 @@ def profile(stage, *, cuda=False):
                 events[1].record()
             row["end"] = time.monotonic()
             if events:
-                _pending.append((row, *events))
+                with _lock:
+                    _pending.append((row, *events))
             else:
                 _write(row)
 
