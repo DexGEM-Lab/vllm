@@ -15,6 +15,7 @@ from vllm.renderers.chat_utils import (
 from vllm.tokenizers.hf import HfTokenizer, ThreadSafeHFTokenizerMixin
 from vllm.utils.async_utils import make_async
 from vllm.utils.func_utils import supports_kw
+from vllm.v1.session_profile import profile
 
 from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 from .hf import BaseHfRenderer
@@ -74,6 +75,7 @@ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
             self._apply_chat_template, executor=self._executor
         )
 
+    @profile("native_template_tokenize")
     def _apply_chat_template(
         self,
         conversation: list[ConversationMessage],
@@ -144,6 +146,7 @@ class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
             prompt["multi_modal_uuids"] = mm_uuids
         return conversation, prompt
 
+    @profile("media_template")
     async def render_messages_async(
         self,
         messages: list[ChatCompletionMessageParam],
