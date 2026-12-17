@@ -2,11 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Validation and suffix construction for strictly appending sessions."""
 
+import hmac
 from dataclasses import replace
 
 import torch
 
 from vllm.multimodal.inputs import MultiModalFeatureSpec
+from vllm.v1.core.sched.session_frontier import FRONTIER_ARG
 from vllm.v1.request import Request, StreamingUpdate
 from vllm.v1.session_profile import profile
 
@@ -53,6 +55,28 @@ def make_strict_append_update(
         session.cache_salt != continuation.cache_salt
     ):
         raise ValueError("session model context changed")
+    frontier = (continuation.sampling_params.extra_args or {}).get(FRONTIER_ARG)
+    if frontier is not None:
+        if (
+            not isinstance(frontier, str)
+            or not session.session_frontier
+            or not hmac.compare_digest(frontier, session.session_frontier)
+            or session.session_frontier_len != session.num_tokens
+        ):
+            raise ValueError("stale or mismatched session frontier")
+        if not continuation.prompt_token_ids:
+            raise ValueError("token delta must be nonempty")
+        for feature in continuation.mm_features:
+            pos = feature.mm_position
+            if pos.offset < 0 or pos.offset + pos.length > len(
+                continuation.prompt_token_ids
+            ):
+                raise ValueError("delta multimodal feature exceeds suffix")
+        update = StreamingUpdate.from_request(continuation)
+        if update is None:
+            raise ValueError("continuation must be resumable")
+        update.preserve_final_output_token = True
+        return update
     prefix_len = session.num_tokens
     prompt = continuation.prompt_token_ids
     if len(prompt) <= prefix_len or prompt[:prefix_len] != session.all_token_ids[:]:

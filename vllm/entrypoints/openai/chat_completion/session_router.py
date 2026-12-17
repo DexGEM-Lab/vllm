@@ -3,7 +3,9 @@
 """Experimental single-process HTTP adapter for strictly appending sessions."""
 
 import asyncio
+import hmac
 import json
+import time
 import uuid
 from collections.abc import AsyncGenerator
 from typing import Any
@@ -17,7 +19,9 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionReque
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.outputs import RequestOutput
+from vllm.renderers.chat_utils import parse_chat_messages_async
 from vllm.sampling_params import SamplingParams
+from vllm.v1.core.sched.session_frontier import FRONTIER_ARG
 from vllm.v1.session_profile import mark, profile
 
 router = APIRouter()
@@ -41,6 +45,8 @@ class _Session:
         sampling_params: SamplingParams,
         lora_request: Any,
         registry: dict[str, "_Session"],
+        native: bool = False,
+        cache_salt: str | None = None,
     ) -> None:
         self.engine = engine
         self.session_id = session_id
@@ -51,6 +57,9 @@ class _Session:
         self.turn: _Turn | None = None
         self.rollback_lock = asyncio.Lock()
         self.accepted_tokens = 0
+        self.native = native
+        self.cache_salt = cache_salt
+        self.frontier: dict | None = None
         self.task = asyncio.create_task(self._run(sampling_params))
 
     async def _input_stream(self) -> AsyncGenerator[StreamingInput, None]:
@@ -79,6 +88,17 @@ class _Session:
                     if choice.finish_reason is not None:
                         if choice.finish_reason != "rollback":
                             self.accepted_tokens = turn.prompt_len + turn.output_tokens
+                            if self.native:
+                                self.frontier = await self.engine.get_session_frontier(
+                                    self.request_id
+                                )
+                                if (
+                                    self.frontier is None
+                                    or self.frontier["tokens"] != self.accepted_tokens
+                                ):
+                                    raise RuntimeError(
+                                        "engine omitted accepted frontier"
+                                    )
                         self.turn = None
                         turn.done.set()
                 turn.outputs.put_nowait(output)
@@ -121,6 +141,9 @@ async def append(raw_request: Request) -> StreamingResponse:
         session_id = body.pop("session_id", None)
         append_requested = body.pop("append", False)
         preempt_requested = body.pop("preempt", False)
+        native_requested = body.pop("token_native", False)
+        delta_ids = body.pop("delta_token_ids", None)
+        frontier = body.pop("frontier", None)
         if not isinstance(session_id, str) or not session_id or len(session_id) > 256:
             raise ValueError(
                 "session_id must be a nonempty string of at most 256 chars"
@@ -131,8 +154,37 @@ async def append(raw_request: Request) -> StreamingResponse:
             raise ValueError("preempt must be a boolean")
         if preempt_requested and not append_requested:
             raise ValueError("preempt requires append=true")
+        if not isinstance(native_requested, bool):
+            raise ValueError("token_native must be a boolean")
+        if delta_ids is not None:
+            if (
+                not append_requested
+                or not isinstance(frontier, str)
+                or len(frontier) != 64
+                or any(c not in "0123456789abcdef" for c in frontier)
+            ):
+                raise ValueError("token delta requires append=true and frontier")
+            if (
+                not isinstance(delta_ids, list)
+                or not delta_ids
+                or any(
+                    not isinstance(i, int) or isinstance(i, bool) or i < 0
+                    for i in delta_ids
+                )
+            ):
+                raise ValueError(
+                    "delta_token_ids must be nonempty nonnegative integers"
+                )
+            if (
+                len(delta_ids) > handler.model_config.max_model_len
+                or max(delta_ids) >= handler.model_config.get_vocab_size()
+            ):
+                raise ValueError("token delta exceeds model limits")
+            body.setdefault("messages", [])
+        elif frontier is not None:
+            raise ValueError("frontier requires delta_token_ids")
         request = ChatCompletionRequest.model_validate(body)
-        if not request.stream or not request.messages:
+        if not request.stream or (not request.messages and delta_ids is None):
             raise ValueError("stream=true and nonempty messages are required")
         if request.n not in (None, 1) or request.use_beam_search or request.stop:
             raise ValueError("n=1, no beam search and no stop strings are required")
@@ -141,6 +193,13 @@ async def append(raw_request: Request) -> StreamingResponse:
     except (ValidationError, ValueError) as error:
         raise HTTPException(400, str(error)) from error
 
+    if delta_ids is not None:
+        # Reject stale/cross-session frontiers before an interrupt can mutate
+        # even the active turn; re-check after the async rollback/render gap.
+        _check_frontier(
+            getattr(raw_request.app.state, "skydive_sessions", {}).get(session_id),
+            frontier,
+        )
     preempt_status = None
     if preempt_requested:
         sessions = getattr(raw_request.app.state, "skydive_sessions", {})
@@ -154,14 +213,81 @@ async def append(raw_request: Request) -> StreamingResponse:
         async with active_session.rollback_lock:
             preempt_status = await _rollback(active_session)
 
-    rendered = await handler.render_chat_request(request)
-    if isinstance(rendered, ErrorResponse):
-        raise HTTPException(rendered.error.code, rendered.error.message)
-    _, engine_inputs = rendered
-    if len(engine_inputs) != 1:
-        raise HTTPException(400, "exactly one rendered prompt is required")
-    engine_input = engine_inputs[0]
-    prompt_len = handler._extract_prompt_len(engine_input)
+    native_session = None
+    if delta_ids is not None:
+        sessions = getattr(raw_request.app.state, "skydive_sessions", {})
+        native_session = _check_frontier(sessions.get(session_id), frontier)
+        error = await handler._check_model(request)
+        if isinstance(error, ErrorResponse):
+            raise HTTPException(error.error.code, error.error.message)
+        if request.truncate_prompt_tokens is not None:
+            raise HTTPException(400, "token-native delta cannot be truncated")
+        if (
+            request.cache_salt is not None
+            and request.cache_salt != native_session.cache_salt
+        ):
+            raise HTTPException(400, "session cache salt changed")
+        prompt = {"prompt_token_ids": delta_ids}
+        if native_session.cache_salt is not None:
+            prompt["cache_salt"] = native_session.cache_salt
+        if request.messages:
+            for message in request.messages:
+                content = message.get("content")
+                if (
+                    message.get("role") != "user"
+                    or isinstance(content, str)
+                    and content
+                ):
+                    raise HTTPException(
+                        400,
+                        "native messages carry only new user media; "
+                        "text belongs in delta_token_ids",
+                    )
+                if isinstance(content, list) and any(
+                    part.get("type") == "text" and part.get("text") for part in content
+                ):
+                    raise HTTPException(
+                        400, "native message text belongs in delta_token_ids"
+                    )
+            _, mm_data, mm_uuids = await parse_chat_messages_async(
+                request.messages,
+                handler.model_config,
+                content_format="openai",
+                mm_processor_kwargs=request.mm_processor_kwargs,
+                media_io_kwargs=request.media_io_kwargs,
+                normalize_for_jinja=False,
+            )
+            if mm_data is not None:
+                prompt["multi_modal_data"] = mm_data
+            if mm_uuids is not None:
+                prompt["multi_modal_uuids"] = mm_uuids
+        if request.mm_processor_kwargs:
+            prompt["mm_processor_kwargs"] = request.mm_processor_kwargs
+        engine_input = await handler.renderer.process_for_engine_async(
+            prompt, time.time()
+        )
+        if engine_input["type"] == "multimodal":
+            mm_config = handler.model_config.multimodal_config
+            counts = native_session.frontier["mm_counts"]
+            for modality, positions in engine_input["mm_placeholders"].items():
+                if counts.get(modality, 0) + len(
+                    positions
+                ) > mm_config.get_limit_per_prompt(modality):
+                    raise HTTPException(400, "session multimodal item limit exceeded")
+        prompt_len = native_session.accepted_tokens + handler._extract_prompt_len(
+            engine_input
+        )
+    else:
+        rendered = await handler.render_chat_request(request)
+        if isinstance(rendered, ErrorResponse):
+            raise HTTPException(rendered.error.code, rendered.error.message)
+        _, engine_inputs = rendered
+        if len(engine_inputs) != 1:
+            raise HTTPException(400, "exactly one rendered prompt is required")
+        engine_input = engine_inputs[0]
+        prompt_len = handler._extract_prompt_len(engine_input)
+    if prompt_len + 1 > handler.model_config.max_model_len:
+        raise HTTPException(400, "session continuation exceeds max_model_len")
     max_tokens = get_max_tokens(
         handler.model_config.max_model_len,
         request.max_completion_tokens
@@ -175,6 +301,13 @@ async def append(raw_request: Request) -> StreamingResponse:
     sampling_params = request.to_sampling_params(
         max_tokens, handler.default_sampling_params
     )
+    if FRONTIER_ARG in (sampling_params.extra_args or {}):
+        raise HTTPException(400, "frontier marker is reserved; use delta_token_ids")
+    if delta_ids is not None:
+        sampling_params.extra_args = {
+            **(sampling_params.extra_args or {}),
+            FRONTIER_ARG: frontier,
+        }
     lora_request = handler._maybe_get_adapters(request, supports_default_mm_loras=True)
     registry = getattr(raw_request.app.state, "skydive_sessions", None)
     if registry is None:
@@ -189,8 +322,18 @@ async def append(raw_request: Request) -> StreamingResponse:
     else:
         if session is not None:
             raise HTTPException(409, "session already exists")
-        session = _Session(engine, session_id, sampling_params, lora_request, registry)
+        session = _Session(
+            engine,
+            session_id,
+            sampling_params,
+            lora_request,
+            registry,
+            native=native_requested,
+            cache_salt=engine_input.get("cache_salt"),
+        )
         registry[session_id] = session
+    if native_requested and not session.native:
+        raise HTTPException(409, "select token_native on session open")
     if session.rollback_lock.locked() or session.turn is not None:
         raise HTTPException(409, "session has a request in progress")
     previous_tokens = session.accepted_tokens
@@ -233,6 +376,8 @@ async def append(raw_request: Request) -> StreamingResponse:
                             }
                         ],
                     }
+                    if session.native:
+                        chunk["choices"][0]["token_ids"] = list(choice.token_ids)
                     yield _event(chunk)
                     if interrupted:
                         yield "data: [DONE]\n\n"
@@ -243,6 +388,7 @@ async def append(raw_request: Request) -> StreamingResponse:
                                 "engine omitted session reuse accounting"
                             )
                         new_prompt_tokens = prompt_len - previous_tokens
+                        receipt = session.frontier if session.native else None
                         yield _event(
                             {
                                 "choices": [],
@@ -252,6 +398,16 @@ async def append(raw_request: Request) -> StreamingResponse:
                                     "total_tokens": new_prompt_tokens + output_tokens,
                                     "prompt_tokens_details": {"cached_tokens": 0},
                                     "reused_session_tokens": reused_tokens,
+                                    **(
+                                        {
+                                            "session_frontier": receipt["id"],
+                                            "accepted_frontier_tokens": receipt[
+                                                "tokens"
+                                            ],
+                                        }
+                                        if receipt is not None
+                                        else {}
+                                    ),
                                 },
                             }
                         )
@@ -317,3 +473,14 @@ async def _rollback(session: _Session) -> str:
         # waiting for the old SSE reader. Its finally block is identity-checked.
         await turn.done.wait()
     return status
+
+
+@profile("frontier_validation")
+def _check_frontier(session: _Session | None, frontier: str) -> _Session:
+    if session is None or session.task.done():
+        raise HTTPException(404, "session expired or not found")
+    if not session.native or session.frontier is None:
+        raise HTTPException(409, "open session with token_native=true first")
+    if not hmac.compare_digest(frontier, session.frontier["id"]):
+        raise HTTPException(409, "stale or mismatched session frontier")
+    return session

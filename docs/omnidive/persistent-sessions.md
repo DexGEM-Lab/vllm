@@ -178,3 +178,46 @@ decodes/hashes, and natively renders the full history on every request. Across
 the measured 2→11-image histories, frontend time grew 10.8→18.8 ms after the graph
 change. A token-native delta adapter would address both that remaining history
 term and the native-text round-trip limitation above.
+
+## Token-native suffixes and accepted-frontier receipts
+
+Open a normal chat session with `"token_native": true`. Its SSE chunks additionally
+contain `choices[].token_ids`; completed-turn usage contains `session_frontier`
+(an opaque64-character SHA-256 receipt) and `accepted_frontier_tokens`. Treat the
+IDs, not the decoded text, as authoritative. The next append can send:
+
+```json
+{"session_id":"s1","append":true,"stream":true,"model":"qwen4-35b-a3b",
+ "frontier":"<receipt from the last completed turn>",
+ "delta_token_ids":[248046,198,248045,846,198],"max_tokens":12}
+```
+
+The delta contains only new native-tokenizer IDs, including the model's message
+separators. For a new image, include only its media carrier in `messages` (user
+`image_url` parts, without text); the text and message framing belong in the IDs.
+Image placeholders in the submitted suffix are **pre-processor**, unexpanded
+native IDs. Only new media are decoded and processed; the server expands those
+placeholders and rebases their feature positions onto the retained frontier.
+`usage.prompt_tokens` and `accepted_frontier_tokens` count the processed tokens,
+so a22-ID suffix containing one image marker can add241 processed tokens.
+Do not regenerate the historical text prefix merely to construct this suffix.
+
+The scheduler hashes newly accepted token IDs and new multimodal identities into
+a domain-separated boundary hash chain. Initial open hashes its initial prefix;
+later commits touch only the delta. The API checks the receipt before rendering
+or interruption, and the scheduler checks it again before mutation. Stale,
+replayed, cross-session or expired receipts reject rather than silently opening
+a new session. A stale receipt returns409 without closing an otherwise live
+session. Model/LoRA/cache-salt identity, full context length and cumulative media
+limits still apply. The hash is a boundary identity, not an authentication token
+or a checksum of physical GPU memory.
+
+This path skips chat template rendering, historical tokenization and historical
+multimodal identity comparison. The ordinary full-history path remains available.
+It also avoids the native-text/special-token round-trip limitation: the client can
+continue after accepted special or whitespace tokens without reconstructing them
+through text. Rollback retains the last completed receipt; abandoned suffixes
+never advance it. `preempt:true` works with a native suffix under the same
+completed-frontier rule, and a completion race still cannot rewind a committed
+turn. Frontend/core validation is delta-sized; existing worker-row restoration
+and hybrid alignment costs are not claimed to disappear.

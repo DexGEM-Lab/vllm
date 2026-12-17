@@ -263,6 +263,10 @@ class Request:
         # keeps its worker row and admission semantics.
         self.persistent_session = persistent_session
         self.session_append = session_append
+        self.session_frontier = ""
+        self.session_frontier_len = 0
+        self.session_frontier_mm = 0
+        self.session_mm_counts: dict[str, int] = {}
         # Count held session tokens at the start of the current turn; cleared
         # if the scheduler preempts and recomputes the request.
         self.session_reused_tokens = 0

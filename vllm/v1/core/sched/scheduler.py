@@ -69,6 +69,7 @@ from vllm.v1.core.sched.session_boundary import (
     SessionBoundary,
     supports_session_rollback,
 )
+from vllm.v1.core.sched.session_frontier import FRONTIER_ARG, commit_frontier
 from vllm.v1.core.sched.strict_append import make_strict_append_update
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -3366,6 +3367,8 @@ class Scheduler(SchedulerInterface):
             if self._update_request_as_session(request, update):
                 return False
 
+        if request.persistent_session:
+            commit_frontier(request)
         if request.session_rollback_enabled:
             self._release_session_boundary(request.request_id)
             self._session_boundaries[request.request_id] = SessionBoundary.capture(
@@ -3613,10 +3616,36 @@ class Scheduler(SchedulerInterface):
                 if existing.status != RequestStatus.WAITING_FOR_STREAMING_REQ:
                     raise ValueError("persistent session is not parked")
                 if (
-                    request.num_prompt_tokens + self.num_sampled_tokens_per_step
+                    request.num_prompt_tokens
+                    + (
+                        existing.num_tokens
+                        if (request.sampling_params.extra_args or {}).get(FRONTIER_ARG)
+                        is not None
+                        else 0
+                    )
+                    + self.num_sampled_tokens_per_step
                     > self.max_model_len
                 ):
                     raise ValueError("persistent continuation exceeds max_model_len")
+                if (request.sampling_params.extra_args or {}).get(
+                    FRONTIER_ARG
+                ) is not None:
+                    mm_config = self.vllm_config.model_config.multimodal_config
+                    if (
+                        mm_config is not None
+                        and self.vllm_config.model_config.is_multimodal_model
+                    ):
+                        counts = dict(existing.session_mm_counts)
+                        for feature in request.mm_features:
+                            counts[feature.modality] = (
+                                counts.get(feature.modality, 0) + 1
+                            )
+                            if counts[
+                                feature.modality
+                            ] > mm_config.get_limit_per_prompt(feature.modality):
+                                raise ValueError(
+                                    "session multimodal item limit exceeded"
+                                )
                 update = make_strict_append_update(existing, request)
                 self._update_request_as_session(existing, update)
                 return

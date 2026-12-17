@@ -1904,6 +1904,21 @@ class EngineCoreProc(EngineCore):
             )
             self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
 
+    def get_session_frontier(self, request_id: str) -> dict | None:
+        self.scheduler.expire_parked_sessions()
+        request = self.scheduler.requests.get(request_id)
+        if (
+            request is None
+            or not request.persistent_session
+            or not request.session_frontier
+        ):
+            return None
+        return {
+            "id": request.session_frontier,
+            "tokens": request.session_frontier_len,
+            "mm_counts": dict(request.session_mm_counts),
+        }
+
     def rollback_session(self, request_id: str) -> str:
         if not self.vllm_config.scheduler_config.enable_session_state_reuse:
             return "not_found"
