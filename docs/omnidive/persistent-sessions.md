@@ -259,3 +259,18 @@ on the ordinary completion path. Async worker retirement remains stream-ordered;
 receipt delivery changes neither accepted token selection nor checkpoint ownership.
 For same-build timing controls, `token_native_receipt: "rpc"` on session open
 retains the former RPC delivery path; default is `"inline"`.
+
+### Qwen4 retained QSA pages (experimental)
+
+Set `retention_pages: 4` on session open; omit it for the original full-history
+policy. It cannot be changed on append. For native appends, `usage.qsa_start_tokens`
+reports the first visible absolute position (in 2,176-token increments on fk1).
+At admission the core releases complete QSA pages wholly before `frontier − R`,
+with `R = retention_pages × page_size`. The partially overlapping page and the
+entire new turn stay visible; this is not a per-token exact sliding mask.
+Target and draft main KV and compressed indexer keys share the new origin;
+raw keys, PLE, GDN/conv, RoPE and the accepted-token receipt do not. Rollback
+restores the last completed turn with its retained window. If memory pressure
+requires recomputing an already trimmed session, the engine evicts it rather
+than silently replaying full attention into the recurrent state. This bounds
+retained QSA **device pages**, not token history, MM quotas or `max_model_len`.

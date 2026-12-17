@@ -1070,7 +1070,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         num_tokens = main_metadata.num_actual_tokens
         indexer_metadata = cast(
             QSAIndexerMetadata,
-            metadata[self.indexer.raw_key_cache.prefix],
+            # Selection IDs and their causal tail share the compressed cache's
+            # window-relative origin. Compression and RoPE still use absolute rows.
+            metadata[self.indexer.compressed_key_cache.prefix],
         )
         main_kv_cache = self.kv_cache
         slot_mapping = main_metadata.slot_mapping
