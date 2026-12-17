@@ -207,6 +207,7 @@ SparseIndexerTopkBackend = Literal[
     "cooperative",
     "persistent",
     "per_row",
+    "qsa_stable",
     "flashinfer",
     "flashinfer_gvr2",
     "torch",
@@ -556,6 +557,8 @@ class KernelConfig:
     - "deep_select": Use DeepSelect kernels (SM100a/SM103a only)
     - "cooperative": Use vLLM's cooperative_topk kernel
     - "persistent": Use vLLM's persistent_topk kernel (CUDA and ROCm)
+    - "qsa_stable": NVIDIA Qwen4 QSA only: break score ties by lower block ID
+      and emit selected blocks in logical order for repeatable sparse reduction.
     - "per_row": Use vLLM's top_k_per_row_decode kernel
     - "flashinfer": Use FlashInfer's top_k_ragged_transform kernel
     - "flashinfer_gvr2": Use FlashInfer's self-sampling GVR V2 top-k

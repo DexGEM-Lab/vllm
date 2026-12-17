@@ -473,7 +473,13 @@ def qsa_prefill_logits_width(
 
 
 # sparse_indexer_topk_backend values QSA supports; "auto" prefers gvr_2.
-QSA_TOPK_BACKENDS = ("auto", "flashinfer_gvr2", "cooperative", "persistent")
+QSA_TOPK_BACKENDS = (
+    "auto",
+    "flashinfer_gvr2",
+    "cooperative",
+    "persistent",
+    "qsa_stable",
+)
 
 
 def use_gvr2_topk(topk_backend: str, block_topk: int, width: int) -> bool:
@@ -573,6 +579,45 @@ def _gvr2_topk(
     )
 
 
+@triton.jit
+def _stable_topk_rows(
+    scores,
+    lengths,
+    indices,
+    score_stride,
+    out_stride,
+    width,
+    K: tl.constexpr,
+    KP: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    """Exact selection by (score descending, logical column ascending).
+
+    Keep traversal order chronological, including when all columns fit.
+    Bounded scratch per row, independent of context length.
+    """
+    r = tl.program_id(0)
+    n = tl.minimum(tl.maximum(tl.load(lengths + r), 0), width)
+    j = tl.arange(0, KP)
+    if n <= K:
+        result = tl.where(j < n, j, -1)
+    else:
+        best = tl.full((KP,), 0, tl.uint64)
+        for start in range(0, n, TILE):
+            col = start + tl.arange(0, TILE)
+            x = tl.load(scores + r.to(tl.int64) * score_stride + col, col < n, 0.0)
+            # QSA scores are nonnegative (sum of ReLUs). Pack score bits
+            # and complemented column into a unique key, leaving 0 for pads.
+            key = (x.to(tl.uint32, bitcast=True).to(tl.uint64) << 32) | (
+                0xFFFFFFFF - col.to(tl.uint32)
+            ).to(tl.uint64)
+            tile_best = tl.topk(tl.where(col < n, key, 0), KP)
+            best = tl.topk(tl.cat(best, tile_best, can_reorder=True), KP)
+        cols = (0xFFFFFFFF - best.to(tl.uint32)).to(tl.int32)
+        result = tl.sort(tl.where(j < K, cols, 0x7FFFFFFF))
+    tl.store(indices + r.to(tl.int64) * out_stride + j, result, j < K)
+
+
 def _topk(
     logits: torch.Tensor,
     visible_blocks: torch.Tensor,
@@ -585,6 +630,20 @@ def _topk(
 ) -> None:
     # gvr_2 where it can run, else the cooperative/persistent chain.
     block_topk = token_topk // compress_ratio
+    if topk_backend == "qsa_stable":
+        kp = triton.next_power_of_2(block_topk)
+        _stable_topk_rows[(logits.shape[0],)](
+            logits,
+            visible_blocks,
+            block_indices,
+            logits.stride(0),
+            block_indices.stride(0),
+            logits.shape[1],
+            K=block_topk,
+            KP=kp,
+            TILE=max(1024, kp),
+        )
+        return
     if use_gvr2_topk(topk_backend, block_topk, logits.shape[1]):
         _gvr2_topk(logits, visible_blocks, block_topk, block_indices, prefill)
         return
