@@ -100,3 +100,20 @@ not establish bitwise equality for every multimodal or block-boundary case.
 
 Measurements and raw-artifact locations are in the
 [OmniDive T1 report](https://github.com/DexGEM-Lab/omnidive/blob/main/docs/reports/52-phase2-T1-PR1-persistent-session.md).
+
+## Debugging the append critical path
+
+Set `VLLM_SESSION_PROFILE=/writable/path/trace` before starting the server. The
+opt-in timeline writes `trace-<pid>.jsonl` for frontend rendering/tokenization,
+multimodal processing, strict delta validation, scheduler admission/scheduling,
+ViT, embedding merge, model execution and sampling/MTP. CUDA spans use events
+polled on later calls, never a per-stage device synchronization. CPU endpoints
+use host monotonic seconds; a loopback driver on the same machine can join them.
+The final few GPU spans need another request to flush. Disable for production;
+when unset the decorated functions are returned unchanged. Worker spans describe
+whole batches: only attribute them to individual turns in single-request runs.
+`execute` includes ViT and embedding merge; subtract nested GPU spans instead of
+adding them twice. Prefill includes state normalization and launch/setup gaps,
+not just GDN kernels. First-token sampling/drafting is distinct from a later
+MTP verification step. This tracing does not enable the stock multimodal timing
+option, whose encoder collector synchronizes around each operation.

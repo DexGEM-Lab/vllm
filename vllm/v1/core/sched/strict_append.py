@@ -8,6 +8,7 @@ import torch
 
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.v1.request import Request, StreamingUpdate
+from vllm.v1.session_profile import profile
 
 
 def _same_feature(a: MultiModalFeatureSpec, b: MultiModalFeatureSpec) -> bool:
@@ -25,6 +26,7 @@ def _same_feature(a: MultiModalFeatureSpec, b: MultiModalFeatureSpec) -> bool:
     return torch.equal(x.is_embed, y.is_embed)
 
 
+@profile("strict_delta")
 def make_strict_append_update(
     session: Request, continuation: Request
 ) -> StreamingUpdate:

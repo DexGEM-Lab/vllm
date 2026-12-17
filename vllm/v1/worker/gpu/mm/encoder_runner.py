@@ -1,3 +1,4 @@
+
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import threading
@@ -20,6 +21,7 @@ from vllm.multimodal.utils import (
 )
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
+from vllm.v1.session_profile import profile
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.utils import (
     EncoderTimingStats,
@@ -182,6 +184,7 @@ class EncoderRunner:
         )
 
     @torch.inference_mode()
+    @profile("vit", cuda=True)
     def execute_mm_encoder(
         self, mm_kwargs: list[tuple[str, MultiModalKwargsItem]]
     ) -> list[torch.Tensor]:
@@ -335,6 +338,7 @@ class EncoderRunner:
         return mm_embeds, is_mm_embed
 
     @torch.inference_mode()
+    @profile("visual_merge", cuda=True)
     def get_inputs_embeds(
         self,
         input_ids: torch.Tensor,

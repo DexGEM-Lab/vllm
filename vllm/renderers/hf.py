@@ -1,3 +1,4 @@
+
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
@@ -63,6 +64,7 @@ from vllm.transformers_utils.chat_templates import (
 from vllm.transformers_utils.processor import cached_get_processor
 from vllm.utils.async_utils import make_async
 from vllm.utils.func_utils import supports_kw
+from vllm.v1.session_profile import profile
 
 from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS, BaseRenderer
 from .inputs.preprocess import parse_dec_only_prompt
@@ -903,6 +905,7 @@ def safe_apply_chat_template(
     tokenize: Literal[False] = ...,
     **kwargs,
 ) -> str: ...
+@profile("template")
 def safe_apply_chat_template(
     model_config: ModelConfig,
     tokenizer: HfTokenizer,
@@ -1072,6 +1075,7 @@ class HfTokensPrompt(TokensPrompt, total=False):
     """Encoding mask, sliced alongside prompt tokens before any padding."""
 
 
+@profile("tokenize")
 def tokenize_prompt(
     tokenizer: TokenizerLike,
     prompt: TextPrompt,
@@ -1385,6 +1389,7 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
 
         return conversation, prompt
 
+    @profile("media_template")
     async def render_messages_async(
         self,
         messages: list[ChatCompletionMessageParam],

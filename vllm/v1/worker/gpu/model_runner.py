@@ -102,6 +102,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 from vllm.v1.sample.ops.topk_topp_sampler import maybe_reserve_topk_topp_workspace
+from vllm.v1.session_profile import profile
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.watermarking.spec_decode import (
@@ -1994,6 +1995,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
     @torch.inference_mode()
+    @profile("execute", cuda=True)
     def execute_model(
         self,
         scheduler_output: SchedulerOutput,
@@ -2446,6 +2448,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     @step_eplb_after()
+    @profile("sample_mtp", cuda=True)
     def sample_tokens(
         self, grammar_output: GrammarOutput | None
     ) -> AsyncModelRunnerOutput | ModelRunnerOutput | None:

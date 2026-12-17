@@ -56,6 +56,7 @@ from vllm.utils.counter import AtomicCounter
 from vllm.utils.mistral import is_mistral_tokenizer
 from vllm.utils.torch_utils import set_default_torch_num_threads
 from vllm.v1.metrics.stats import MultiModalCacheStats
+from vllm.v1.session_profile import profile
 
 from .embed_utils import safe_load_prompt_embeds
 from .inputs import (
@@ -1153,6 +1154,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
         return mm_uuid_items
 
+    @profile("mm_preprocess")
     def _process_multimodal(
         self,
         prompt: list[int],

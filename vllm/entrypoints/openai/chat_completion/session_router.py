@@ -18,6 +18,7 @@ from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.outputs import RequestOutput
 from vllm.sampling_params import SamplingParams
+from vllm.v1.session_profile import mark, profile
 
 router = APIRouter()
 
@@ -69,6 +70,7 @@ class _Session:
                 session_id=self.session_id,
                 persistent_session=True,
             ):
+                mark("engine_output", request=self.request_id)
                 turn = self.turn
                 if turn is None:
                     continue
@@ -104,6 +106,7 @@ def _event(data: dict[str, Any]) -> str:
 
 
 @router.post("/v1/skydive/append")
+@profile("http_append")
 async def append(raw_request: Request) -> StreamingResponse:
     handler = raw_request.app.state.openai_serving_chat
     if handler is None:
@@ -181,6 +184,7 @@ async def append(raw_request: Request) -> StreamingResponse:
     )
     session.turn = turn
     session.inputs.put_nowait(turn)
+    mark("http_submit", request=session.request_id, session=session_id)
 
     async def generate() -> AsyncGenerator[str, None]:
         output_tokens = 0

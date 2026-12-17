@@ -1,3 +1,4 @@
+
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
@@ -68,6 +69,7 @@ from vllm.renderers.metrics import observe_request_render_duration
 from vllm.renderers.types import ChatTemplateConfig
 from vllm.utils.mistral import is_mistral_tool_parser
 from vllm.utils.mistral import mt as _mt
+from vllm.v1.session_profile import profile
 
 logger = init_logger(__name__)
 
@@ -258,6 +260,7 @@ class OnlineRenderer:
             request.build_chat_params()
         ).chat_template_kwargs
 
+    @profile("render_total")
     async def render_chat(
         self,
         request: ChatCompletionRequest,
