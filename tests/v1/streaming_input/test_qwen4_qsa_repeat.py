@@ -63,7 +63,10 @@ def test_stable_qsa_ties_strides_and_short_rows(width, k):
     not os.getenv("VLLM_TEST_QWEN4_MODEL"),
     reason="set VLLM_TEST_QWEN4_MODEL to the Qwen4 checkpoint",
 )
-def test_qwen4_nvfp4_repeat_after_2500_token_rollback():
+def test_qwen4_nvfp4_repeat_after_2500_token_rollback(monkeypatch):
+    # CUDA availability was queried during collection. Never fork that context.
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+
     from transformers import AutoTokenizer
 
     from vllm.config import AttentionConfig
