@@ -23,7 +23,9 @@ from vllm.renderers.chat_utils import parse_chat_messages_async
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.session_frontier import (
     FRONTIER_ARG,
+    HEAD_ARG,
     RETENTION_ARG,
+    validate_head_pages,
     validate_retention_pages,
 )
 from vllm.v1.session_profile import mark, profile
@@ -162,6 +164,13 @@ async def append(raw_request: Request) -> StreamingResponse:
             raise ValueError("request body must be an object")
         session_id = body.pop("session_id", None)
         append_requested = body.pop("append", False)
+        head_pages = None
+        if "retention_head_pages" in body:
+            if append_requested or "retention_pages" not in body:
+                raise ValueError(
+                    "select retention_head_pages with retention_pages on session open"
+                )
+            head_pages = validate_head_pages(body.pop("retention_head_pages"))
         retention_pages = None
         if "retention_pages" in body:
             if append_requested:
@@ -333,12 +342,13 @@ async def append(raw_request: Request) -> StreamingResponse:
     sampling_params = request.to_sampling_params(
         max_tokens, handler.default_sampling_params
     )
-    if RETENTION_ARG in (sampling_params.extra_args or {}):
+    if {RETENTION_ARG, HEAD_ARG}.intersection(sampling_params.extra_args or {}):
         raise HTTPException(400, "retention marker is reserved; use retention_pages")
     if retention_pages is not None:
         sampling_params.extra_args = {
             **(sampling_params.extra_args or {}),
             RETENTION_ARG: retention_pages,
+            **({HEAD_ARG: head_pages} if head_pages is not None else {}),
         }
     if FRONTIER_ARG in (sampling_params.extra_args or {}):
         raise HTTPException(400, "frontier marker is reserved; use delta_token_ids")
@@ -456,9 +466,12 @@ async def append(raw_request: Request) -> StreamingResponse:
                                         {
                                             **(
                                                 {
-                                                    "qsa_start_tokens": receipt[
-                                                        "qsa_start_tokens"
-                                                    ]
+                                                    key: receipt[key]
+                                                    for key in (
+                                                        "qsa_start_tokens",
+                                                        "qsa_head_pages",
+                                                    )
+                                                    if key in receipt
                                                 }
                                                 if "qsa_start_tokens" in receipt
                                                 else {}

@@ -264,8 +264,8 @@ retains the former RPC delivery path; default is `"inline"`.
 
 Set `retention_pages: 4` on session open; omit it for the original full-history
 policy. It cannot be changed on append. For native appends, `usage.qsa_start_tokens`
-reports the first visible absolute position (in 2,176-token increments on fk1).
-At admission the core releases complete QSA pages wholly before `frontier − R`,
+reports the first absolute position of the retained tail (2,176-token pages on fk1).
+At admission the core releases complete non-head QSA pages before `frontier − R`,
 with `R = retention_pages × page_size`. The partially overlapping page and the
 entire new turn stay visible; this is not a per-token exact sliding mask.
 Target and draft main KV and compressed indexer keys share the new origin;
@@ -274,3 +274,11 @@ restores the last completed turn with its retained window. If memory pressure
 requires recomputing an already trimmed session, the engine evicts it rather
 than silently replaying full attention into the recurrent state. This bounds
 retained QSA **device pages**, not token history, MM quotas or `max_model_len`.
+
+Set `retention_head_pages: H` alongside `retention_pages: R` on open to
+reserve a prefix as well as the sliding tail. With retention enabled, H defaults
+to **one page**; set H to zero for tail-only. Omitting `retention_pages` still
+keeps full history. Both counts are in manager pages. The union is contiguous
+until the tail passes the head. Afterwards the visible columns are `[0,H)` and
+`[qsa_start_tokens/page_size, frontier]`. The receipt reports `qsa_head_pages`
+as the configured H; `qsa_start_tokens` is zero until the first gap opens.

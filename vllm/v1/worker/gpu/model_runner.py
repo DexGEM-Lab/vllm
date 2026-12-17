@@ -841,6 +841,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             slot_mapping_enabled=[g.uses_slot_mapping for g in kv_cache_groups],
             dcp_sharded=[g.dcp_sharded for g in kv_cache_groups],
             sliding_window_reach=[g.sliding_window_reach for g in kv_cache_groups],
+            clear_unused_columns=self.scheduler_config.enable_session_state_reuse,
             cp_size=self.dcp_size,
             cp_rank=self.dcp_rank,
             cp_interleave=self.cp_interleave,
