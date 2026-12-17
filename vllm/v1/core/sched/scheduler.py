@@ -69,10 +69,16 @@ from vllm.v1.core.sched.session_boundary import (
     SessionBoundary,
     supports_session_rollback,
 )
-from vllm.v1.core.sched.session_frontier import FRONTIER_ARG, commit_frontier
+from vllm.v1.core.sched.session_frontier import (
+    FRONTIER_ARG,
+    RETENTION_ARG,
+    commit_frontier,
+    frontier_receipt,
+    validate_retention_pages,
+)
 from vllm.v1.core.sched.strict_append import make_strict_append_update
 from vllm.v1.core.sched.utils import check_stop, remove_all
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.engine import (
     EngineCoreEventType,
     EngineCoreOutput,
@@ -2125,6 +2131,11 @@ class Scheduler(SchedulerInterface):
         assert request.status == RequestStatus.RUNNING, (
             "Only running requests can be preempted"
         )
+        if request.session_qsa_start_page:
+            request.status = RequestStatus.FINISHED_ERROR
+            self._free_request(request)
+            self._session_evicted.append(request)
+            return
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
         self._free_request_blocks(request)
@@ -2222,6 +2233,19 @@ class Scheduler(SchedulerInterface):
         # Keep the materialized frontier intact; strict append also retains
         # the accepted tail that has not yet been fed through the model.
         assert keep_end >= session.num_computed_tokens
+        if session.session_retention_pages is not None:
+            released = self._session_boundaries[session.request_id].evict_before_append(
+                session, self.kv_cache_manager, self.block_size
+            )
+            if released:
+                self._free_cow_retained_blocks(released, session.last_sched_seq)
+                logger.info(
+                    "Session QSA eviction: id=%s start_page=%d frontier=%d blocks=%d",
+                    session.session_id,
+                    session.session_qsa_start_page,
+                    session.num_computed_tokens,
+                    len(released) // 2,
+                )
         del session._all_token_ids[keep_end:]
         del session.block_hashes[keep_end // self.hash_block_size :]
         session._output_token_ids.clear()
@@ -3058,11 +3082,7 @@ class Scheduler(SchedulerInterface):
                             else None
                         ),
                         session_frontier=(
-                            {
-                                "id": request.session_frontier,
-                                "tokens": request.session_frontier_len,
-                                "mm_counts": dict(request.session_mm_counts),
-                            }
+                            frontier_receipt(request, self.block_size)
                             if stopped
                             and request.persistent_session
                             and request.status
@@ -3628,6 +3648,31 @@ class Scheduler(SchedulerInterface):
             # This also makes APC cached-token accounting unambiguous on replay.
             request.prefix_cache_hit_limit = 0
             request.session_rollback_enabled = self._session_rollback_supported
+            extra = request.sampling_params.extra_args or {}
+            if RETENTION_ARG in extra:
+                if request.session_append:
+                    raise ValueError("select retention_pages on session open")
+                if (
+                    not request.session_rollback_enabled
+                    or getattr(
+                        self.vllm_config.model_config.hf_text_config,
+                        "indexer_n_heads",
+                        None,
+                    )
+                    is None
+                    or self.connector is not None
+                    or self.parallel_config.decode_context_parallel_size != 1
+                    or self.parallel_config.prefill_context_parallel_size != 1
+                    or any(
+                        g.block_size != self.block_size
+                        for g in self.kv_cache_config.kv_cache_groups
+                        if g.manager_cls is FullAttentionManager
+                    )
+                ):
+                    raise ValueError("retention_pages requires local Qwen4 QSA pages")
+                request.session_retention_pages = validate_retention_pages(
+                    extra[RETENTION_ARG]
+                )
             if request.session_rollback_enabled and request.structured_output_request:
                 raise ValueError(
                     "rollback-enabled sessions do not support structured output"

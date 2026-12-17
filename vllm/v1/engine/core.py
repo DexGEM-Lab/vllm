@@ -78,6 +78,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.session_boundary import session_snapshot_reserve
+from vllm.v1.core.sched.session_frontier import frontier_receipt
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     get_kv_cache_kind,
@@ -1913,11 +1914,7 @@ class EngineCoreProc(EngineCore):
             or not request.session_frontier
         ):
             return None
-        return {
-            "id": request.session_frontier,
-            "tokens": request.session_frontier_len,
-            "mm_counts": dict(request.session_mm_counts),
-        }
+        return frontier_receipt(request, self.scheduler.block_size)
 
     def rollback_session(self, request_id: str) -> str:
         if not self.vllm_config.scheduler_config.enable_session_state_reuse:

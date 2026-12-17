@@ -13,6 +13,24 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 FRONTIER_ARG = "skydive_session_frontier"
+RETENTION_ARG = "skydive_session_retention_pages"
+
+
+def validate_retention_pages(value: object) -> int:
+    if type(value) is not int or value < 1 or value > 2**31 - 1:
+        raise ValueError("retention_pages must be a positive 32-bit integer")
+    return value
+
+
+def frontier_receipt(request: "Request", page_size: int) -> dict:
+    receipt = {
+        "id": request.session_frontier,
+        "tokens": request.session_frontier_len,
+        "mm_counts": dict(request.session_mm_counts),
+    }
+    if request.session_retention_pages is not None:
+        receipt["qsa_start_tokens"] = request.session_qsa_start_page * page_size
+    return receipt
 
 
 @profile("frontier_commit")
