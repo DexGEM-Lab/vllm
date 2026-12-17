@@ -232,3 +232,22 @@ maximum output budget. The measured controller-age law is:69.8 ms remaining save
 adds73.4 ms versus ignoring it. Both policies must suppress obsolete commands at
 execution. This is an application admission rule, not a claim that an image hash
 can classify materiality.
+
+## Boundary-aware private resume prefill (P6)
+
+The Round1 aligned-split timings above describe the prior path. Retained
+rollback-enabled sessions now run one query across a hybrid boundary when the
+Mamba live table advances by at most one column. The existing fused pre-copy
+places the accepted recurrence at the query-end page before prefill. Those pages
+remain private/unhashed, so no intermediate canonical APC checkpoint is needed.
+Opens, recomputation without retained state, public/shared requests and larger
+multi-column advances keep the canonical splitter.
+
+The602-token position sweep had~92 ms medians before a crossing and108–127 ms in
+the crossing band; private coalescing keeps~92 ms medians at every position.
+The bitwise prediction is not claimed: long-prefix aligned baseline repeats are
+themselves non-bitwise. Exact captured mutable-state restoration, identical
+greedy IDs and baseline-calibrated within-method variation gate the isolated
+canary. See report52 Round2 for calibration bounds and per-layer determinism
+follow-ups. Its live crossingp95 fell155→94 ms, but epoch opens and total-median
+regression still prevent public cut-over under the fresh stock comparison.
