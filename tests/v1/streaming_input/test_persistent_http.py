@@ -124,3 +124,37 @@ def test_gate_off_hides_route():
             assert result.status_code == 404
 
     asyncio.run(run())
+
+
+def test_inline_preempt_validation_and_parked_noop():
+    async def run():
+        app = _app()
+
+        async def rollback(request_id):
+            return "noop"
+
+        app.state.openai_serving_chat.engine_client.rollback_session = rollback
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            bad = {**_body("1,2,3"), "preempt": True}
+            assert (
+                await client.post("/v1/skydive/append", json=bad)
+            ).status_code == 400
+            bad = {**_body("1,2,3", True), "preempt": "true"}
+            assert (
+                await client.post("/v1/skydive/append", json=bad)
+            ).status_code == 400
+            missing = {**_body("1,2,3", True), "preempt": True}
+            assert (
+                await client.post("/v1/skydive/append", json=missing)
+            ).status_code == 404
+            await client.post("/v1/skydive/append", json=_body("1,2,3"))
+            body = {**_body("1,2,3,42,4", True), "preempt": True}
+            result = await client.post("/v1/skydive/append", json=body)
+            assert result.status_code == 200
+            assert result.headers["X-SkyDive-Preempt"] == "noop"
+            assert _events(result)[-1]["usage"]["prompt_tokens"] == 1
+            await client.delete("/v1/skydive/sessions/s1")
+
+    asyncio.run(run())

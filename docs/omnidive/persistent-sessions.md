@@ -117,3 +117,26 @@ adding them twice. Prefill includes state normalization and launch/setup gaps,
 not just GDN kernels. First-token sampling/drafting is distinct from a later
 MTP verification step. This tracing does not enable the stock multimodal timing
 option, whose encoder collector synchronizes around each operation.
+
+## Replace an in-flight append with a new frame
+
+`POST /v1/skydive/append` also accepts `"append": true, "preempt": true`.
+Send the complete history through the last **completed** turn plus the new input,
+omitting the abandoned input/output. The adapter sends PR3's scheduler interrupt
+before rendering the new frame, waits for the bounded in-flight drain and exact
+boundary restore, then admits the replacement through the same strict-append
+path. It never waits for the old burst's token budget. No second block owner,
+state snapshot mechanism, or per-step synchronization is introduced.
+The old SSE terminates with `finish_reason: "rollback"`; discard its output.
+The replacement SSE has `X-SkyDive-Preempt: rolled_back` (or `noop` if the old
+turn had already committed). A completion race does not rewind a completed turn:
+if the supplied history omits that newly committed boundary it is rejected by
+the existing strict-prefix check. A rejected replacement does not undo a
+successful rollback. Initial turns without a checkpoint return `409`.
+
+This is a scheduling primitive, not a change detector. Calling it on every
+camera frame can make action age worse: restoration and replacement prefill
+must be paid before another action can execute. Gate on material changes in the
+application; exact image-hash equality only detects exact duplicates, not
+semantic immateriality. Event-to-action-completion timing must include the
+rollback ACK, not restart its clock at replacement admission.

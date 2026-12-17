@@ -90,7 +90,8 @@ def test_rollback_before_park_delivery_then_expiry():
     assert not scheduler._rollback_sessions
 
 
-def test_http_rollback_finishes_only_the_interrupted_sse():
+@pytest.mark.parametrize("inline_preempt", [False, True])
+def test_http_rollback_finishes_only_the_interrupted_sse(inline_preempt):
     async def run():
         app = _app()
         engine = app.state.openai_serving_chat.engine_client
@@ -156,12 +157,17 @@ def test_http_rollback_finishes_only_the_interrupted_sse():
                 c.post("/v1/skydive/append", json=_body("1,2,42,90", True))
             )
             await asyncio.wait_for(decoding.wait(), 1)
-            assert (await asyncio.wait_for(c.post(url), 2)).json() == {
-                "status": "rolled_back"
-            }
+            if inline_preempt:
+                body = {**_body("1,2,42,11", True), "preempt": True}
+                new = await asyncio.wait_for(c.post("/v1/skydive/append", json=body), 2)
+                assert new.headers["X-SkyDive-Preempt"] == "rolled_back"
+            else:
+                assert (await asyncio.wait_for(c.post(url), 2)).json() == {
+                    "status": "rolled_back"
+                }
+                new = await c.post("/v1/skydive/append", json=_body("1,2,42,11", True))
             assert _events(await old)[-1]["choices"][0]["finish_reason"] == "rollback"
             assert (await c.post(url)).json() == {"status": "noop"}
-            new = await c.post("/v1/skydive/append", json=_body("1,2,42,11", True))
             assert _events(new)[-1]["usage"]["prompt_tokens"] == 1
             assert (await c.delete("/v1/skydive/sessions/s1")).status_code == 200
 

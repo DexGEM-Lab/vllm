@@ -120,12 +120,17 @@ async def append(raw_request: Request) -> StreamingResponse:
             raise ValueError("request body must be an object")
         session_id = body.pop("session_id", None)
         append_requested = body.pop("append", False)
+        preempt_requested = body.pop("preempt", False)
         if not isinstance(session_id, str) or not session_id or len(session_id) > 256:
             raise ValueError(
                 "session_id must be a nonempty string of at most 256 chars"
             )
         if not isinstance(append_requested, bool):
             raise ValueError("append must be a boolean")
+        if not isinstance(preempt_requested, bool):
+            raise ValueError("preempt must be a boolean")
+        if preempt_requested and not append_requested:
+            raise ValueError("preempt requires append=true")
         request = ChatCompletionRequest.model_validate(body)
         if not request.stream or not request.messages:
             raise ValueError("stream=true and nonempty messages are required")
@@ -135,6 +140,19 @@ async def append(raw_request: Request) -> StreamingResponse:
             raise ValueError("tools, logprobs and echo are not supported")
     except (ValidationError, ValueError) as error:
         raise HTTPException(400, str(error)) from error
+
+    preempt_status = None
+    if preempt_requested:
+        sessions = getattr(raw_request.app.state, "skydive_sessions", {})
+        active_session = sessions.get(session_id)
+        if active_session is None or active_session.task.done():
+            raise HTTPException(404, "session expired or not found")
+        if active_session.rollback_lock.locked():
+            raise HTTPException(409, "session has an interrupt in progress")
+        # Send the scheduler interrupt before rendering the incoming frame.
+        # Rendering first would allow an entire short burst to finish meanwhile.
+        async with active_session.rollback_lock:
+            preempt_status = await _rollback(active_session)
 
     rendered = await handler.render_chat_request(request)
     if isinstance(rendered, ErrorResponse):
@@ -251,7 +269,12 @@ async def append(raw_request: Request) -> StreamingResponse:
                 if session.turn is turn:
                     await session.close()
 
-    return StreamingResponse(generate(), media_type="text/event-stream")
+    headers = (
+        {"X-SkyDive-Preempt": preempt_status} if preempt_status is not None else None
+    )
+    return StreamingResponse(
+        generate(), media_type="text/event-stream", headers=headers
+    )
 
 
 @router.delete("/v1/skydive/sessions/{session_id}")
@@ -274,18 +297,23 @@ async def rollback_session(session_id: str, request: Request) -> dict[str, str]:
     if session is None:
         raise HTTPException(404, "session expired or not found")
     async with session.rollback_lock:
-        turn = session.turn
-        if turn is not None:
-            await turn.submitted.wait()
-        status = await session.engine.rollback_session(session.request_id)
-        if status == "not_found":
-            raise HTTPException(404, "session expired or not found")
-        if status == "no_boundary":
-            raise HTTPException(409, "session has no completed turn to restore")
-        if status == "unsupported":
-            raise HTTPException(409, "rollback is unavailable for this model/cache")
-        if turn is not None and status == "rolled_back":
-            # Wait for AsyncLLM to retire the old output turn, not for the SSE
-            # client to read it. The next append may start as soon as we ACK.
-            await turn.done.wait()
-        return {"status": status}
+        return {"status": await _rollback(session)}
+
+
+async def _rollback(session: _Session) -> str:
+    """One scheduler transition for explicit rollback and preempting append."""
+    turn = session.turn
+    if turn is not None:
+        await turn.submitted.wait()
+    status = await session.engine.rollback_session(session.request_id)
+    if status == "not_found":
+        raise HTTPException(404, "session expired or not found")
+    if status == "no_boundary":
+        raise HTTPException(409, "session has no completed turn to restore")
+    if status == "unsupported":
+        raise HTTPException(409, "rollback is unavailable for this model/cache")
+    if turn is not None and status == "rolled_back":
+        # Retire the old output turn before admitting the replacement, without
+        # waiting for the old SSE reader. Its finally block is identity-checked.
+        await turn.done.wait()
+    return status
