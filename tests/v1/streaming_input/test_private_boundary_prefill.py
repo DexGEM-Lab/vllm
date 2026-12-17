@@ -10,9 +10,9 @@ from tests.v1.streaming_input.test_scheduler_streaming import DummyRequest
 from vllm.v1.core.sched.scheduler import Scheduler
 
 
-def split(p, *, private=True, retained=True, persistent=True):
+def split(p, *, private=True, retained=True, persistent=True, delta=602):
     start = 4352 + p
-    req = DummyRequest("private", prompt_token_ids=[1] * (start + 602))
+    req = DummyRequest("private", prompt_token_ids=[1] * (start + delta))
     req.num_computed_tokens = start
     req.persistent_session = persistent
     req.session_rollback_enabled = private
@@ -29,7 +29,7 @@ def split(p, *, private=True, retained=True, persistent=True):
         mamba_has_prefill_checkpoint_blocks=False,
         mamba_prefill_checkpoint_alignment=None,
     )
-    return Scheduler._mamba_block_aligned_split(stub, req, 602)
+    return Scheduler._mamba_block_aligned_split(stub, req, delta)
 
 
 @pytest.mark.parametrize("p", [0, 512, 1574, 1575, 1664, 1800, 2000, 2175])
@@ -82,3 +82,7 @@ def test_noncanonical_private_pages_are_never_shared_through_apc():
     _, hit, _ = manager.get_computed_blocks(observer)
     assert hit >= 1600
     manager.free(public)
+
+
+def test_multi_page_resume_keeps_allocator_canonical_advance():
+    assert split(1821, delta=4096) == 355

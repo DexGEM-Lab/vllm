@@ -698,14 +698,20 @@ class Scheduler(SchedulerInterface):
         # page before prefill. No intermediate boundary state is published.
         # Keep opens/recomputation on the canonical path; only a genuinely
         # retained resume can defer the state checkpoint to its query end.
+        block_size = self.cache_config.block_size
+        destination_advance = (
+            start + num_new_tokens + block_size - 1
+        ) // block_size - (start + block_size - 1) // block_size
         if (
             request.persistent_session
             and request.session_rollback_enabled
             and request.session_reused_tokens > 0
+            # MambaManager advances its live/scratch table by at most one
+            # column per step. Larger queries retain the canonical chunking.
+            and destination_advance <= 1
         ):
             return num_new_tokens
 
-        block_size = self.cache_config.block_size
         ckpt_block_size = (
             self.hash_block_size if self.mamba_partial_cache_hit else self.block_size
         )
