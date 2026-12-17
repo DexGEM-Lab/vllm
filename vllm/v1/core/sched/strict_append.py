@@ -32,7 +32,7 @@ def _same_feature(a: MultiModalFeatureSpec, b: MultiModalFeatureSpec) -> bool:
 def make_strict_append_update(
     session: Request, continuation: Request
 ) -> StreamingUpdate:
-    """Validate the complete new prompt and return a delta-only stream update.
+    """Validate a full continuation or a receipt-bound native token suffix.
 
     No request is mutated on validation failure. All accepted output IDs,
     including the final sampled-but-uncomputed token, belong to the prefix.
@@ -59,6 +59,8 @@ def make_strict_append_update(
     if frontier is not None:
         if (
             not isinstance(frontier, str)
+            or len(frontier) != 64
+            or any(c not in "0123456789abcdef" for c in frontier)
             or not session.session_frontier
             or not hmac.compare_digest(frontier, session.session_frontier)
             or session.session_frontier_len != session.num_tokens

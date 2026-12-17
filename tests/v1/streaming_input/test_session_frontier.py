@@ -229,3 +229,14 @@ def test_native_frontier_survives_discarded_turn_rollback():
     assert session.session_frontier_len == count
     assert session.all_token_ids[:] == [1, 2, 3, STOP_TOKEN]
     scheduler.finish_requests("session", RequestStatus.FINISHED_ABORTED)
+
+
+@pytest.mark.parametrize("bad", ["é" * 64, "0" * 63, 123, "z" * 64])
+def test_core_rejects_malformed_frontier_without_mutation(bad):
+    session = DummyRequest("session", prompt_token_ids=[1, 2, 3])
+    commit_frontier(session)
+    new = DummyRequest("session", prompt_token_ids=[4])
+    new.sampling_params.extra_args = {FRONTIER_ARG: bad}
+    with pytest.raises(ValueError, match="frontier"):
+        make_strict_append_update(session, new)
+    assert session.all_token_ids[:] == [1, 2, 3]
