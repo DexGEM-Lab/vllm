@@ -21,12 +21,15 @@ def _compact_rows(
     r = tl.program_id(0)
     cols = tl.arange(0, TILE)
     ids = tl.load(table + r * stride + cols, cols < width, other=0)
-    first = tl.min(tl.where(ids != 0, cols, TILE), axis=0)
-    # Retired and graph-padding rows have no pages.
-    first = tl.where(first == TILE, 0, first)
-    ids = tl.load(table + r * stride + first + cols, first + cols < width, other=0)
+    # Rows are [head | null gap | tail | zero padding]. With an empty
+    # head this is tail-only retention. Neither dense nor dummy rows shift.
+    head = tl.min(tl.where((cols < width) & (ids == 0), cols, TILE), axis=0)
+    tail = tl.min(tl.where((cols > head) & (ids != 0), cols, TILE), axis=0)
+    skipped = tl.where(tail == TILE, 0, tail - head)
+    src = tl.where(cols < head, cols, cols + skipped)
+    ids = tl.load(table + r * stride + src, src < width, other=0)
     tl.store(out + r * out_stride + cols, ids, cols < width)
-    tl.store(bases + r, first * page_size)
+    tl.store(bases + r, skipped * page_size)
 
 
 class QSAWindow:

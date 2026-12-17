@@ -62,7 +62,9 @@ class BlockTables:
         slot_mapping_enabled: list[bool] | None = None,
         dcp_sharded: list[bool] | None = None,
         sliding_window_reach: list[int] | None = None,
+        clear_unused_columns: bool = False,
     ):
+        self.clear_unused_columns = clear_unused_columns
         self.block_sizes = block_sizes
         self.max_num_reqs = max_num_reqs
         self.max_num_batched_tokens = max_num_batched_tokens
@@ -234,6 +236,7 @@ class BlockTables:
             self.sliding_window_reach,
             self.block_sizes_tensor,
             MASK_SLIDING_WINDOW=mask_sliding_window,
+            CLEAR_UNUSED=self.clear_unused_columns,
             BLOCK_SIZE=1024,
         )
         return tuple(bt[:num_reqs_padded] for bt in out)
@@ -326,6 +329,7 @@ def _gather_block_tables_kernel(
     block_sizes_ptr,  # [num_kv_cache_groups]
     MASK_SLIDING_WINDOW: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    CLEAR_UNUSED: tl.constexpr = False,
 ):
     # kv cache group id
     group_id = tl.program_id(0)
@@ -368,14 +372,17 @@ def _gather_block_tables_kernel(
             reach > 0, tl.maximum(first_pos - reach, 0) // block_size, 0
         )
 
-    for i in tl.range(0, num_blocks, BLOCK_SIZE):
+    # Gap compaction scans the row. Never mistake stale columns from a
+    # previously longer occupant for the start of a retained tail.
+    write_width = max_num_blocks if CLEAR_UNUSED else num_blocks
+    for i in tl.range(0, write_width, BLOCK_SIZE):
         offset = i + tl.arange(0, BLOCK_SIZE)
         block_ids = tl.load(
             src_row_ptr + offset,
             mask=(offset >= num_null) & (offset < num_blocks),
             other=0,
         )
-        tl.store(dst_row_ptr + offset, block_ids, mask=offset < num_blocks)
+        tl.store(dst_row_ptr + offset, block_ids, mask=offset < write_width)
 
 
 @triton.jit

@@ -14,6 +14,14 @@ if TYPE_CHECKING:
 
 FRONTIER_ARG = "skydive_session_frontier"
 RETENTION_ARG = "skydive_session_retention_pages"
+HEAD_ARG = "skydive_session_retention_head_pages"
+DEFAULT_RETENTION_HEAD_PAGES = 0
+
+
+def validate_head_pages(value: object) -> int:
+    if type(value) is not int or not 0 <= value <= 2**31 - 1:
+        raise ValueError("retention_head_pages must be a nonnegative 32-bit integer")
+    return value
 
 
 def validate_retention_pages(value: object) -> int:
@@ -30,6 +38,7 @@ def frontier_receipt(request: "Request", page_size: int) -> dict:
     }
     if request.session_retention_pages is not None:
         receipt["qsa_start_tokens"] = request.session_qsa_start_page * page_size
+        receipt["qsa_head_pages"] = request.session_retention_head_pages
     return receipt
 
 

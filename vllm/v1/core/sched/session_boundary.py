@@ -127,7 +127,9 @@ class SessionBoundary:
         assert pages is not None
         frontier = min(request.num_computed_tokens, self.num_computed_tokens)
         stop = frontier // page_size - pages
-        start = request.session_qsa_start_page
+        start = max(
+            request.session_qsa_start_page, request.session_retention_head_pages
+        )
         if stop <= start:
             return []
         released = []

@@ -70,10 +70,13 @@ from vllm.v1.core.sched.session_boundary import (
     supports_session_rollback,
 )
 from vllm.v1.core.sched.session_frontier import (
+    DEFAULT_RETENTION_HEAD_PAGES,
     FRONTIER_ARG,
+    HEAD_ARG,
     RETENTION_ARG,
     commit_frontier,
     frontier_receipt,
+    validate_head_pages,
     validate_retention_pages,
 )
 from vllm.v1.core.sched.strict_append import make_strict_append_update
@@ -3649,6 +3652,8 @@ class Scheduler(SchedulerInterface):
             request.prefix_cache_hit_limit = 0
             request.session_rollback_enabled = self._session_rollback_supported
             extra = request.sampling_params.extra_args or {}
+            if HEAD_ARG in extra and RETENTION_ARG not in extra:
+                raise ValueError("retention_head_pages requires retention_pages")
             if RETENTION_ARG in extra:
                 if request.session_append:
                     raise ValueError("select retention_pages on session open")
@@ -3670,6 +3675,9 @@ class Scheduler(SchedulerInterface):
                     )
                 ):
                     raise ValueError("retention_pages requires local Qwen4 QSA pages")
+                request.session_retention_head_pages = validate_head_pages(
+                    extra.get(HEAD_ARG, DEFAULT_RETENTION_HEAD_PAGES)
+                )
                 request.session_retention_pages = validate_retention_pages(
                     extra[RETENTION_ARG]
                 )

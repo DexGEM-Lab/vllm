@@ -274,3 +274,10 @@ restores the last completed turn with its retained window. If memory pressure
 requires recomputing an already trimmed session, the engine evicts it rather
 than silently replaying full attention into the recurrent state. This bounds
 retained QSA **device pages**, not token history, MM quotas or `max_model_len`.
+
+Set `retention_head_pages: H` alongside `retention_pages: R` on open to
+reserve a prefix as well as the sliding tail. Both counts are in manager
+pages; H may be zero for tail-only. The union is contiguous until the tail
+passes the head. Afterwards the visible columns are `[0,H)` and
+`[qsa_start_tokens/page_size, frontier]`. The receipt reports `qsa_head_pages`
+as the configured H; `qsa_start_tokens` is zero until the first gap opens.

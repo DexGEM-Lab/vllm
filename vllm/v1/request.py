@@ -271,6 +271,7 @@ class Request:
         # if the scheduler preempts and recomputes the request.
         self.session_reused_tokens = 0
         self.session_retention_pages: int | None = None
+        self.session_retention_head_pages = 0
         self.session_qsa_start_page = 0
         self.session_rollback_enabled = False
         self.session_rolling_back = False

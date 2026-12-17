@@ -18,7 +18,7 @@ from tests.v1.streaming_input.test_persistent_rollback import _append, _request
 from tests.v1.streaming_input.test_scheduler_streaming import STOP_TOKEN
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.sched.session_boundary import SessionBoundary
-from vllm.v1.core.sched.session_frontier import RETENTION_ARG
+from vllm.v1.core.sched.session_frontier import HEAD_ARG, RETENTION_ARG
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
@@ -43,7 +43,8 @@ def _stop(scheduler, scheduled):
 
 
 @pytest.mark.parametrize("tokens,drop", [(47, 0), (48, 1), (49, 1), (81, 3)])
-def test_evict_rollback_and_expire(tokens, drop):
+@pytest.mark.parametrize("head", [0, 1, 2])
+def test_evict_rollback_and_expire(tokens, drop, head):
     scheduler = create_scheduler()
     scheduler._session_rollback_supported = True
     cache = scheduler.kv_cache_manager
@@ -51,17 +52,19 @@ def test_evict_rollback_and_expire(tokens, drop):
     free_before = pool.get_num_free_blocks()
     history = list(range(tokens))
     req = _request(history)
-    req.sampling_params.extra_args = {RETENTION_ARG: 2}
+    req.sampling_params.extra_args = {RETENTION_ARG: 2, HEAD_ARG: head}
     original = _park(scheduler, req)[0]
     free_parked = pool.get_num_free_blocks()
     accepted = history + [STOP_TOKEN]
     # Stop between scheduler admission and execution: no suffix allocations yet.
     scheduler.add_request(_request(accepted + [77] * 32, append=True))
-    kept = [0] * drop + original[drop:]
+    start = min(head, drop)
+    freed = drop - start
+    kept = original[:start] + [0] * freed + original[drop:]
     assert cache.get_block_ids("session")[0] == kept
-    assert pool.get_num_free_blocks() == free_parked + drop
-    assert all(pool.blocks[i].ref_cnt == 0 for i in original[:drop])
-    assert all(pool.blocks[i].session_pin for i in original[drop:])
+    assert pool.get_num_free_blocks() == free_parked + freed
+    assert all(pool.blocks[i].ref_cnt == 0 for i in original[start:drop])
+    assert all(pool.blocks[i].session_pin for i in kept if i)
     assert req.num_computed_tokens == tokens
     scheduled = scheduler.schedule()
     assert scheduled.scheduled_new_reqs[0].block_ids[0][: len(kept)] == kept
@@ -70,13 +73,13 @@ def test_evict_rollback_and_expire(tokens, drop):
     scheduler.restore_session_boundary("session")
     assert cache.get_block_ids("session")[0] == kept
     assert list(req.all_token_ids) == accepted
-    assert req.session_qsa_start_page == drop
-    assert pool.get_num_free_blocks() == free_parked + drop
+    assert req.session_qsa_start_page == (drop if freed else 0)
+    assert pool.get_num_free_blocks() == free_parked + freed
     # An alternate append must not drop the same pages twice.
     out = _stop(scheduler, _append(scheduler, accepted + [99]))
     assert (
         out[req.client_index].outputs[-1].session_frontier["qsa_start_tokens"]
-        == drop * 16
+        == (drop if freed else 0) * 16
     )
     assert req.status == RequestStatus.WAITING_FOR_STREAMING_REQ
     scheduler._session_parked_deadlines["session"] = 0
@@ -144,14 +147,14 @@ def test_graph_window_kernel_mixed_rows_and_mtp_length_advance():
     # Python mock of the page permutation. No accelerator context required.
     code = """import torch
 from vllm.models.qwen4_exp.common.session_window import QSAWindow
-w=QSAWindow(3,5,2176,"cpu")
-t=torch.tensor([[0,0,21,8,17],[4,2,11,3,0],[0,0,0,0,0]],dtype=torch.int32)
-absolute=torch.tensor([8709,4400,0],dtype=torch.int32)
-assert w.compact(t).tolist()==[[21,8,17,0,0],[4,2,11,3,0],[0,0,0,0,0]]
-assert w.update_lengths(absolute).tolist()==[4357,4400,0]
+w=QSAWindow(4,5,2176,"cpu")
+t=torch.tensor([[0,0,21,8,17],[4,2,11,3,0],[0,0,0,0,0],[31,0,0,11,8]],dtype=torch.int32)
+absolute=torch.tensor([8709,4400,0,10001],dtype=torch.int32)
+assert w.compact(t).tolist()==[[21,8,17,0,0],[4,2,11,3,0],[0,0,0,0,0],[31,11,8,0,0]]
+assert w.update_lengths(absolute).tolist()==[4357,4400,0,5649]
 absolute[0]+=1
-assert w.update_lengths().tolist()==[4358,4400,0]
-assert absolute.tolist()==[8710,4400,0]
+assert w.update_lengths().tolist()==[4358,4400,0,5649]
+assert absolute.tolist()==[8710,4400,0,10001]
 """
     subprocess.run(
         [sys.executable, "-c", code],
@@ -171,6 +174,27 @@ def test_invalid_http_retention(value):
             )
             assert resp.status_code == 400
             assert "retention_pages" in resp.text
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "opts",
+    [
+        {"retention_head_pages": 1},
+        {"retention_pages": 2, "retention_head_pages": -1},
+        {"retention_pages": 2, "retention_head_pages": True},
+        {"retention_pages": 2, "retention_head_pages": 0, "append": True},
+    ],
+)
+def test_invalid_http_head_retention(opts):
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=_app()), base_url="http://test"
+        ) as c:
+            response = await c.post("/v1/skydive/append", json={**_body("1,2"), **opts})
+            assert response.status_code == 400
+            assert "retention_head_pages" in response.text
 
     asyncio.run(run())
 
