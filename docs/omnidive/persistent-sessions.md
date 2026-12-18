@@ -98,8 +98,8 @@ partition changes numerical results on this layout. Additional controls compare
 row-released/retained MTP streams and exact accepted-slot state copies. These do
 not establish bitwise equality for every multimodal or block-boundary case.
 
-Measurements and raw-artifact locations are in the
-[OmniDive T1 report](https://github.com/DexGEM-Lab/omnidive/blob/main/docs/reports/52-phase2-T1-PR1-persistent-session.md).
+Measurements and benchmark summaries are in
+[OmniDive Benchmarks](https://github.com/DexGEM-Lab/OmniDive/blob/main/docs/BENCHMARKS.md).
 
 ## Debugging the append critical path
 

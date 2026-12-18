@@ -1,0 +1,8 @@
+vLLM (DexGEM Lab OmniDive Fork)
+Copyright 2026 DexGEM Lab
+
+This repository is a derivative work of vLLM (https://github.com/vllm-project/vllm),
+licensed under the Apache License, Version 2.0 (see LICENSE).
+All upstream vLLM copyright notices and attributions remain intact.
+Part of the OmniDive project (https://github.com/DexGEM-Lab/OmniDive;
+project page: https://dex-gem.ai/omnidive/, mirror: https://dex-gem.com/omnidive/).

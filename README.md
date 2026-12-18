@@ -1,111 +1,70 @@
-<!-- markdownlint-disable MD001 MD041 -->
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/vllm-project/vllm/main/docs/assets/logos/vllm-logo-text-dark.png">
-    <img alt="vLLM" src="https://raw.githubusercontent.com/vllm-project/vllm/main/docs/assets/logos/vllm-logo-text-light.png" width=55%>
-  </picture>
-</p>
+# vLLM (DexGEM Lab OmniDive Fork)
 
-<h3 align="center">
-Easy, fast, and cheap LLM serving for everyone
-</h3>
+This repository is the **DexGEM Lab fork of [vLLM](https://github.com/vllm-project/vllm)** (based on upstream commit `5807f69`) adding opt-in **persistent strictly-appending sessions** for full-duplex vision-language streaming in [OmniDive](https://github.com/DexGEM-Lab/OmniDive) ([project page](https://dex-gem.ai/omnidive/), [mirror](https://dex-gem.com/omnidive/)).
 
-<p align="center">
-| <a href="https://docs.vllm.ai"><b>Documentation</b></a> | <a href="https://blog.vllm.ai/"><b>Blog</b></a> | <a href="https://arxiv.org/abs/2309.06180"><b>Paper</b></a> | <a href="https://x.com/vllm_project"><b>Twitter/X</b></a> | <a href="https://discuss.vllm.ai"><b>User Forum</b></a> | <a href="https://slack.vllm.ai"><b>Developer Slack</b></a> |
-</p>
+All fork behavior is **disabled by default**; without `--enable-session-state-reuse`, vLLM behaves identically to upstream.
 
-🔥 We have built a vLLM website to help you get started with vLLM. Please visit [vllm.ai](https://vllm.ai) to learn more.
-For events, please visit [vllm.ai/events](https://vllm.ai/events) to join us.
+- **Project page:** https://dex-gem.ai/omnidive/ (mirror: https://dex-gem.com/omnidive/)
+- **Fork design & implementation guide:** [docs/omnidive/persistent-sessions.md](docs/omnidive/persistent-sessions.md)
+- **OmniDive architecture & benchmarks:** [OmniDive](https://github.com/DexGEM-Lab/OmniDive) (`docs/DESIGN.md`, `docs/BENCHMARKS.md`)
+- **Upstream vLLM documentation:** https://docs.vllm.ai/
 
----
+## 1-Minute Mental Model
 
-## About
+Standard OpenAI chat serving re-matches and re-prefills hybrid recurrent/sparse states across turns when an agent streams new frames at 2–10 Hz. With `--enable-session-state-reuse`:
 
-vLLM is a fast and easy-to-use library for LLM inference and serving.
+1. **Scheduler-owned persistent frontier:** Each session keeps a private sequence frontier (KV blocks + hybrid GDN/PLE/QSA recurrent state) across strictly-appending turns via `POST /v1/skydive/append`, with scheduler-owned token-native frontier hash receipts.
+2. **Async scheduling + MTP verification:** Persistent appends run under async scheduling and preserve Multi-Token Prediction (MTP) speculative draft verification.
+3. **Committed boundary rollback:** On visual barge-in, the engine restores the committed GDN/PLE/QSA boundary and reclaims the interrupted suffix without re-prefilling the prefix.
+4. **Opt-in QSA retention & deterministic sparse selection:** Page-aligned head-and-tail QSA retention keeps bounded parked footprints, and deterministic sparse winner ordering stabilizes long-prefix rollback logits.
 
-Originally developed in the [Sky Computing Lab](https://sky.cs.berkeley.edu) at UC Berkeley, vLLM has grown into one of the most active open-source AI projects built and maintained by a diverse community of many dozens of academic institutions and companies from over 2000 contributors.
+## Quickstart
 
-vLLM is fast with:
+### Build / install from source
 
-- State-of-the-art serving throughput
-- Efficient management of attention key and value memory with [**PagedAttention**](https://blog.vllm.ai/2023/06/20/vllm.html)
-- Continuous batching of incoming requests, chunked prefill, prefix caching
-- Fast and flexible model execution with piecewise and full CUDA/HIP graphs
-- Quantization: FP8, MXFP8/MXFP4, NVFP4, INT8, INT4, GPTQ/AWQ, GGUF, compressed-tensors, ModelOpt, TorchAO, and [more](https://docs.vllm.ai/en/latest/features/quantization/index.html)
-- Optimized attention kernels including FlashAttention, FlashInfer, TRTLLM-GEN, FlashMLA, and Triton
-- Optimized GEMM/MoE kernels for various precisions using CUTLASS, TRTLLM-GEN, CuTeDSL
-- Speculative decoding including n-gram, suffix, EAGLE, DFlash
-- Automatic kernel generation and graph-level transformations using torch.compile
-- Disaggregated prefill, decode, and encode
-
-vLLM is flexible and easy to use with:
-
-- Seamless integration with popular Hugging Face models
-- High-throughput serving with various decoding algorithms, including *parallel sampling*, *beam search*, and more
-- Tensor, pipeline, data, expert, and context parallelism for distributed inference
-- Streaming outputs
-- Generation of structured outputs using xgrammar or guidance
-- Tool calling and reasoning parsers
-- OpenAI-compatible API server, plus Anthropic Messages API and gRPC support
-- Efficient multi-LoRA support for dense and MoE layers
-- Support for NVIDIA GPUs, AMD GPUs, Intel GPUs, and x86/ARM/PowerPC CPUs. Additionally, diverse hardware plugins such as Google TPUs, Intel Gaudi, IBM Spyre, Huawei Ascend, Rebellions NPU, Apple Silicon, MetaX GPU, Iluvatar CoreX GPU, and more.
-
-vLLM seamlessly supports 200+ model architectures on Hugging Face, including:
-
-- Decoder-only LLMs (e.g., Llama, Qwen, Gemma)
-- Mixture-of-Expert LLMs (e.g., Mixtral, DeepSeek-V3, Qwen-MoE, GPT-OSS)
-- Hybrid attention and state-space models (e.g., Mamba, Qwen3.5)
-- Multi-modal models (e.g., LLaVA, Qwen-VL, Pixtral)
-- Embedding and retrieval models (e.g., E5-Mistral, GTE, ColBERT)
-- Reward and classification models (e.g., Qwen-Math)
-
-Find the full list of supported models [here](https://docs.vllm.ai/en/latest/models/supported_models.html).
-
-## Getting Started
-
-Install vLLM with [`uv`](https://docs.astral.sh/uv/) (recommended) or `pip`:
+Requires Linux, CUDA 12+, and an NVIDIA GPU.
 
 ```bash
-uv pip install vllm
-vllm download-kernels  # precompiled kernels for faster startup
+git clone https://github.com/DexGEM-Lab/vllm.git
+cd vllm
+pip install -e .
 ```
 
-Or [build from source](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/index.html#build-wheel-from-source) for development.
+### Serve with persistent sessions enabled
 
-Visit our [documentation](https://docs.vllm.ai/en/latest/) to learn more.
+Requires Linux, CUDA 12+, an NVIDIA GPU, and a local Qwen4 checkpoint.
 
-- [Installation](https://docs.vllm.ai/en/latest/getting_started/installation.html)
-- [Quickstart](https://docs.vllm.ai/en/latest/getting_started/quickstart.html)
-- [List of Supported Models](https://docs.vllm.ai/en/latest/models/supported_models.html)
-
-## Contributing
-
-We welcome and value any contributions and collaborations.
-Please check out [Contributing to vLLM](https://docs.vllm.ai/en/latest/contributing/index.html) for how to get involved.
-
-## Citation
-
-If you use vLLM for your research, please cite our [paper](https://arxiv.org/abs/2309.06180):
-
-```bibtex
-@inproceedings{kwon2023efficient,
-  title={Efficient Memory Management for Large Language Model Serving with PagedAttention},
-  author={Woosuk Kwon and Zhuohan Li and Siyuan Zhuang and Ying Sheng and Lianmin Zheng and Cody Hao Yu and Joseph E. Gonzalez and Hao Zhang and Ion Stoica},
-  booktitle={Proceedings of the ACM SIGOPS 29th Symposium on Operating Systems Principles},
-  year={2023}
-}
+```bash
+vllm serve /path/to/Qwen4-35B-A3B-FP8 \
+  --served-model-name qwen4-35b-a3b \
+  --enable-session-state-reuse \
+  --host 127.0.0.1 --port 8000
 ```
 
-## Contact Us
+### Run fork regression tests
 
-<!-- --8<-- [start:contact-us] -->
-- For technical questions and feature requests, please use GitHub [Issues](https://github.com/vllm-project/vllm/issues)
-- For discussing with fellow users, please use the [vLLM Forum](https://discuss.vllm.ai)
-- For coordinating contributions and development, please use [Slack](https://slack.vllm.ai)
-- For security disclosures, please use GitHub's [Security Advisories](https://github.com/vllm-project/vllm/security/advisories) feature
-- For collaborations and partnerships, please contact us at [collaboration@vllm.ai](mailto:collaboration@vllm.ai)
-<!-- --8<-- [end:contact-us] -->
+Requires a vLLM Python test environment for CPU unit tests covering strict append, frontier receipts, rollback, lifecycle, and retention:
 
-## Media Kit
+```bash
+pytest -q \
+  tests/v1/streaming_input/test_strict_append.py \
+  tests/v1/streaming_input/test_session_frontier.py \
+  tests/v1/streaming_input/test_persistent_lifecycle.py \
+  tests/v1/streaming_input/test_persistent_rollback.py \
+  tests/v1/streaming_input/test_session_retention.py
+```
 
-- If you wish to use vLLM's logo, please refer to [our media kit repo](https://github.com/vllm-project/media-kit)
+Requires Linux, CUDA 12+, an NVIDIA GPU, and a local Qwen4 checkpoint for the GPU determinism regression:
+
+```bash
+VLLM_TEST_QWEN4_MODEL=/path/to/checkpoint \
+  pytest tests/v1/streaming_input/test_qwen4_qsa_repeat.py
+```
+
+## Model-Weight Licenses
+
+This fork contains inference-engine code only and distributes no model weights. Qwen4 checkpoints remain governed by their upstream Qwen model license.
+
+## Upstream Attribution & License
+
+This fork preserves upstream **vLLM** under the **Apache License 2.0** — see [LICENSE](LICENSE) and [NOTICE](NOTICE). All upstream vLLM copyrights and contributor attributions remain intact.
